@@ -1,885 +1,387 @@
 # 08_09 プロセスフロー設計
 
-## 1. 目的
+## 1. 目的・対象範囲
 
 本書では、Sensor ProcessとCommunication Processの起動から終了までの処理フローを定義する。
 
-これまでのプログラム設計を、実際のプログラムが動作する順番に整理する。
+対象はRaspberry Pi上のEdge Applicationとし、Cloudflare WorkerおよびD1内部の処理は対象外とする。
 
----
+本書では、08_01～08_08で定義したクラス、データ、Message Queue、通信、エラー処理の設計を、実際の処理順序に沿って整理する。
 
-## 2. 全体構成
+## 2. プロセス全体の動作
 
-本システムでは、2つのプロセスが連携して動作する。
+本システムは、Sensor ProcessとCommunication Processの2つのプロセスで構成する。
 
-```text id="q5qk8m"
-┌─────────────────────┐
-│   Sensor Process    │
-│                     │
-│ DHT11読み取り       │
-│ SensorData生成      │
-└──────────┬──────────┘
-           │
-           │ Message Queue
-           ▼
-┌─────────────────────┐
-│ Communication       │
-│ Process             │
-│                     │
-│ SensorData受信      │
-│ HTTPS送信           │
-└──────────┬──────────┘
-           │
-           │ HTTPS
-           ▼
-┌─────────────────────┐
-│ Cloudflare Worker   │
-└──────────┬──────────┘
-           │
-           ▼
-      Cloudflare D1
-```
-
----
-
-## 3. プロセスの起動
-
-システム起動後、systemdによって各プロセスが起動する。
-
-対象サービス：
-
-```text id="m6d2e7"
-sensor-process.service
-communication-process.service
-```
-
-基本的には、
-
-```text id="i9i8z3"
-OS起動
-  ↓
-systemd
-  ↓
+```text
+DHT11
+  |
+  v
 Sensor Process
-  ↓
+  |
+  | SensorData
+  v
+POSIX Message Queue
+  |
+  v
 Communication Process
+  |
+  | HTTPS POST
+  v
+Cloudflare Worker
+  |
+  v
+Cloudflare D1
 ```
 
-という形で動作する。
+### 2.1 各プロセスの役割
 
-Communication Processはネットワークが利用可能になってから起動する。
+| プロセス | 主な処理 |
+|---|---|
+| Sensor Process | DHT11読み取り、SensorData生成、Queue送信 |
+| Communication Process | Queue受信、JSON生成、HTTPS送信、通信リトライ |
 
----
+両プロセスはMessage Queueを介して連携する。
 
-## 4. Sensor Process起動フロー
+Sensor Processは通信処理の完了を待たず、Queueへの送信後に次のセンサー処理へ進む。
 
-Sensor Process起動時の処理は以下とする。
+Communication ProcessはQueueからデータを受信し、1件ずつHTTPS送信する。
 
-```text id="m9v7a3"
+## 3. Sensor Processの起動・定常処理・終了
+
+### 3.1 起動処理
+
+Sensor Processの起動時は、以下の順序で処理する。
+
+```text
 Sensor Process起動
-      ↓
-Dht11Sensor生成・初期化
-      ↓
+  |
+  v
+SIGINT・SIGTERM登録
+  |
+  v
+Dht11Sensor生成
+  |
+  v
+DHT11初期化
+  |
+  v
 Message Queue初期化
-      ↓
+  |
+  v
+data_id初期化
+  |
+  v
 定常処理開始
 ```
 
-初期化に失敗した場合は、エラーをログへ出力してプロセスを終了する。
+DHT11またはMessage Queueの初期化に失敗した場合は、エラーをログに出力してプロセスを終了する。
 
----
+Message QueueはSensor Processが作成またはオープンする。
 
-## 5. Communication Process起動フロー
+### 3.2 定常処理
 
-Communication Process起動時の処理は以下とする。
+Sensor Processは、以下の処理を繰り返す。
 
-```text id="4b5qfz"
-Communication Process起動
-      ↓
-設定読み込み
-      ↓
-Message Queue初期化
-      ↓
-CloudflareClient初期化
-      ↓
-受信待ち開始
-```
+```text
+DHT11読み取り
+  |
+  v
+読み取り成功？
+  |
+  +-- YES --> SensorData生成
+  |              |
+  |              v
+  |          Queue送信
+  |
+  +-- NO ---> エラーログ出力
+                 |
+                 v
+             次周期へ
 
-初期化に必要な設定が取得できない場合など、通信処理を開始できない場合はエラーとして扱う。
-
----
-
-## 6. Sensor Processの定常処理
-
-Sensor Processは5秒周期でセンサデータを取得する。
-
-基本フロー：
-
-```text id="5c7nbs"
-センサ読み取り
-      ↓
-成功？
-  ┌───┴───┐
- YES      NO
-  ↓        ↓
-SensorData  ログ出力
-生成        ↓
-  ↓       次周期
-Queue送信
-  ↓
+  |
+  v
 5秒待機
-  ↓
-繰り返し
+  |
+  v
+次の読み取り
 ```
 
----
+センサー読み取りに成功した場合のみSensorDataを生成する。
 
-## 7. SensorData生成フロー
+Queue送信に失敗してもSensor Processは停止せず、次の周期へ進む。
 
-DHT11の読み取りに成功するとSensorDataを生成する。
+### 3.3 センサー読み取り
 
-```text id="5y2y2y"
-DHT11
-  ↓
-temperature取得
-  ↓
-humidity取得
-  ↓
-data_id設定
-  ↓
-timestamp設定
-  ↓
-SensorData完成
+DHT11の読み取りは最大3回まで試行する。
+
+| 項目 | 処理 |
+|---|---|
+| 初回読み取り | DHT11から温度・湿度を取得 |
+| 読み取り失敗 | エラーをログ出力 |
+| 再試行待機 | 500ms |
+| 最大試行回数 | 3回 |
+
+3回すべて失敗した場合は、その周期のSensorDataを生成しない。
+
+### 3.4 取得周期
+
+センサー読み取りおよびQueue送信の処理後、5秒間待機する。
+
+待機は1秒単位で行い、各待機の前に終了要求を確認する。
+
+したがって、実際の読み取り開始間隔は、処理時間を含めて5秒より長くなる場合がある。
+
+### 3.5 終了処理
+
+SIGINTまたはSIGTERMを受信した場合、終了要求フラグを設定する。
+
+定常処理の終了後、Message Queueをクローズしてプロセスを終了する。
+
+Dht11SensorのデストラクタでGPIOを解放する。
+
+Message Queue自体は削除しない。
+
+## 4. SensorData生成とQueue送信
+
+### 4.1 SensorData生成
+
+DHT11の読み取りに成功した場合、以下の項目を設定する。
+
+| 項目 | 設定内容 |
+|---|---|
+| temperature | DHT11から取得した温度 |
+| humidity | DHT11から取得した湿度 |
+| timestamp | データ取得時のUTC Unix秒 |
+| data_id | Sensor Processが管理する識別番号 |
+
+data_idはSensor Process内で1から開始し、SensorDataを生成するたびに加算する。
+
+センサー読み取りに失敗した場合はSensorDataを生成しないため、data_idも消費しない。
+
+Queue送信に失敗した場合でも、生成済みdata_idを戻さない。
+
+### 4.2 Queue送信
+
+SensorDataの生成後、Message Queueへ送信する。
+
+| 項目 | 仕様 |
+|---|---|
+| Queue名 | `/raspberry_pi_edge_iot_sensor_data` |
+| 最大メッセージ数 | 100 |
+| 送信方式 | 非ブロッキング |
+| メッセージサイズ | `sizeof(SensorData)` |
+
+Queue送信に成功した場合は、次の取得周期へ進む。
+
+Queue Fullなどで送信に失敗した場合は、エラーをログに出力して当該データを破棄する。送信の空きを待つ処理や、後から再送する処理は行わない。
+
+## 5. Communication Processの起動・受信処理
+
+### 5.1 起動処理
+
+Communication Processの起動時は、以下の順序で処理する。
+
+```text
+Communication Process起動
+  |
+  v
+SIGINT・SIGTERM登録
+  |
+  v
+環境変数取得
+  |
+  v
+Message Queue初期化
+  |
+  v
+CloudflareClient生成・初期化
+  |
+  v
+定常処理開始
 ```
 
-この時点で、通信に必要なデータがすべて揃う。
+取得する環境変数は以下とする。
 
----
+- `CLOUDFLARE_WORKER_URL`
+- `CLOUDFLARE_SHARED_SECRET`
 
-## 8. data_id生成フロー
+環境変数が未設定または空の場合は、エラーをログに出力して終了する。
 
-`data_id`はSensor Processが管理する。
+### 5.2 Message Queue初期化
 
-SensorDataを生成するたびに、次の識別番号を設定する。
+Communication Processは、Sensor Processが作成した既存のMessage Queueをオープンする。
 
-```text id="4f98yq"
-SensorData生成
-     ↓
-data_id = 次の番号
-```
+Communication ProcessからQueueを新規作成してはならない。
 
-センサ読み取りに失敗した場合はSensorDataを生成しないため、基本的に`data_id`も消費しない。
+Queueが存在しない場合は、1秒間隔で初期化を再試行する。
 
----
+その他の初期化エラーはエラーをログに出力してプロセスを終了する。
 
-## 9. timestamp生成フロー
+### 5.3 受信処理
 
-`timestamp`はSensorDataを生成するときに取得する。
+初期化完了後、Message QueueからSensorDataを受信する。
 
-```text id="7k5z0r"
-DHT11読み取り成功
-      ↓
-現在時刻取得
-      ↓
-timestamp設定
-```
-
-単位はUTC Unix秒とする。
-
----
-
-## 10. Message Queue送信フロー
-
-SensorDataが完成したらMessage Queueへ送信する。
-
-```text id="l1hj2j"
-SensorData完成
-      ↓
-Queue送信
-      │
-      ├─ 成功 → 5秒待機
-      │
-      └─ 失敗 → ログ出力 → 5秒待機
-```
-
-Queue送信失敗時にSensor Processを停止しない。
-
----
-
-## 11. Communication Processの受信フロー
-
-Communication ProcessはQueueからSensorDataを受信するまで待機する。
-
-```text id="7qk9uk"
-受信待ち
-   ↓
+```text
+Queue受信待ち
+  |
+  v
 SensorData受信
-   ↓
-通信処理
-   ↓
+  |
+  v
+終了要求確認
+  |
+  v
+HTTPS送信処理
+  |
+  v
 次の受信待ち
 ```
 
-データがない場合は、そのまま待機する。
+Queueにデータがない場合は、受信処理で待機する。
 
----
+受信に成功した場合は、受信したSensorDataを変更せずに送信処理へ渡す。
 
-## 12. HTTP送信フロー
+### 5.4 受信エラー
 
-SensorDataを受信したらCloudflare Workerへ送信する。
+受信エラーは以下のように扱う。
 
-```text id="p5y7g8"
+| エラー | 処理 |
+|---|---|
+| EINTR | 終了要求を確認し、終了要求がなければ受信処理へ戻る |
+| その他の受信エラー | エラーログを出力し、1秒待機して再試行 |
+| データサイズ不一致 | 不正データとして破棄 |
+
+## 6. HTTPS送信・リトライ処理
+
+### 6.1 HTTPS送信
+
+受信したSensorDataをCloudflareClientへ渡し、Cloudflare WorkerへHTTPS POSTする。
+
+```text
 SensorData
-      ↓
-CloudflareClient
-      ↓
+  |
+  v
 JSON生成
-      ↓
-HTTPヘッダー設定
-      ↓
+  |
+  v
+HTTP Header設定
+  |
+  v
 HTTPS POST
-      ↓
-HTTPレスポンス
+  |
+  v
+HTTPレスポンス取得
+  |
+  v
+送信結果判定
 ```
 
----
+JSONには以下の項目を設定する。
 
-## 13. 通信結果の判定
+- `data_id`
+- `temperature`
+- `humidity`
+- `timestamp`
 
-HTTPレスポンスを受け取ったら、通信結果を確認する。
+認証にはHTTP Header `X-Edge-IoT-Shared-Secret`を使用する。
 
-```text id="5sq6v3"
-HTTPレスポンス
-      ↓
-ステータス確認
-      │
-      ├─ 2xx → 成功
-      │
-      ├─ 4xx → 失敗・再送しない
-      │
-      └─ 5xx → リトライ
-```
+### 6.2 通信結果の判定
 
-HTTP通信そのものに失敗した場合もリトライ対象とする。
+| 結果 | 判定 |
+|---|---|
+| HTTP 2xx | 成功 |
+| HTTP 3xx・4xx | 失敗、リトライしない |
+| HTTP 5xx | 失敗、リトライする |
+| libcurl通信エラー | 失敗、リトライする |
 
----
+HTTP通信のタイムアウトは、通信全体および接続確立までをそれぞれ5秒とする。
 
-## 14. 通信成功フロー
+### 6.3 リトライ処理
 
-HTTP 2xxの場合は通信成功とする。
+リトライ対象のエラーが発生した場合、初回送信を含めて最大4回送信する。
 
-```text id="6g0w8a"
-HTTPS POST
-   ↓
-HTTP 2xx
-   ↓
-成功
-   ↓
-次のSensorData受信
-```
+| 試行 | 待機時間 |
+|---|---:|
+| 初回送信 | なし |
+| 1回目の再送 | 1秒 |
+| 2回目の再送 | 2秒 |
+| 3回目の再送 | 4秒 |
 
----
+HTTP 4xxなどリトライ対象外のエラーでは、再送しない。
 
-## 15. 通信失敗フロー
+### 6.4 リトライ時のデータ
 
-リトライ対象の通信失敗の場合は、最大回数まで再送する。
+リトライ時は、最初に受信したSensorDataをそのまま使用する。
 
-```text id="f0j6fy"
-HTTPS POST
-   ↓
-通信失敗
-   ↓
-リトライ判定
-   ↓
-待機
-   ↓
-再送
-```
+`data_id`、`temperature`、`humidity`、`timestamp`を変更してはならない。
 
----
+途中で送信に成功した場合は、そのデータの処理を終了して次のQueue受信へ進む。
 
-## 16. リトライフロー
+最大回数まで送信に失敗した場合は、エラーログを出力して当該データの処理を終了する。
 
-1つのSensorDataに対する最大送信回数は4回とする。
+## 7. 異常系・データ破棄・プロセス停止
 
-```text id="h4m4cv"
-初回送信
-   ↓
-失敗
-   ↓
-1秒待機
-   ↓
-1回目リトライ
-   ↓
-失敗
-   ↓
-2秒待機
-   ↓
-2回目リトライ
-   ↓
-失敗
-   ↓
-4秒待機
-   ↓
-3回目リトライ
-```
+### 7.1 データが破棄される条件
 
----
+以下の場合、対象のSensorDataは再取得・再送されない。
 
-## 17. リトライ成功
+| 発生箇所 | 条件 | データの扱い |
+|---|---|---|
+| Sensor Process | センサー読み取りが3回失敗 | SensorDataを生成しない |
+| Sensor Process | Queue送信失敗 | 生成済みデータを破棄 |
+| Communication Process | HTTP 3xx・4xx | リトライせず処理終了 |
+| Communication Process | 最大リトライ回数まで送信失敗 | データを破棄 |
+| Communication Process | 受信データサイズ不一致 | 不正データを破棄 |
 
-途中のリトライで通信に成功した場合、そのSensorDataの処理を終了する。
+本システムでは、未送信データをファイルなどへ永続化する機能は設けない。
 
-```text id="7q8c2k"
-初回送信
-   ↓
-失敗
-   ↓
-1秒
-   ↓
-リトライ
-   ↓
-HTTP 200
-   ↓
-成功
-   ↓
-次のSensorData
-```
+### 7.2 Message Queueの保持
 
----
+`mq_close()`はプロセスが使用しているQueue descriptorを閉じる処理であり、Message Queue自体を削除する処理ではない。
 
-## 18. リトライ全失敗
+通常のプロセス終了時には`mq_unlink()`を実行しない。
 
-4回すべての送信に失敗した場合は、そのSensorDataの処理を終了する。
+そのため、Queue内に未受信のメッセージが残っている場合、プロセス再起動後もQueueが残っていれば、そのメッセージを受信できる。
 
-```text id="t7d5f4"
-最大4回送信
-      ↓
-すべて失敗
-      ↓
-エラーログ
-      ↓
-次のSensorData受信
-```
+ただし、OS再起動などでMessage Queueが失われた場合、未送信データは復旧できない。
 
-Communication Process自体は終了しない。
+### 7.3 プロセス停止順序
 
----
+正常停止時は以下の順序とする。
 
-## 19. リトライ時のデータ
-
-リトライ時には最初に受信したSensorDataをそのまま使用する。
-
-```text id="2x7q6a"
-data_id = 10
-temperature = 25.4
-humidity = 60.0
-timestamp = 1750000000
-```
-
-これらを変更せずに再送する。
-
----
-
-## 20. Sensor ProcessとCommunication Processの並行動作
-
-2つのプロセスは独立して動作する。
-
-例えば、
-
-```text id="7f9w2q"
-Sensor Process
-    │
-    ├─ DHT11読み取り
-    │
-    ├─ Queue送信
-    │
-    └─ 5秒待機
-             │
-             │
-Communication Process
-    │
-    ├─ Queue受信
-    │
-    ├─ HTTPS送信
-    │
-    └─ 次の受信待ち
-```
-
-Sensor Processが5秒ごとにデータを生成する一方、Communication ProcessはQueueからデータを受け取ったタイミングで通信処理を行う。
-
----
-
-## 21. Communication Processが遅い場合
-
-Communication ProcessがHTTPS通信などで時間がかかっている場合、Sensor Processは独立して動作する。
-
-生成されたSensorDataはQueueへ蓄積される。
-
-```text id="lbyi0q"
-Sensor Process
-   ↓
-data 1
-   ↓
-data 2
-   ↓
-data 3
-   ↓
-Queue
-   ↓
-Communication Process
-```
-
-Queueの最大容量は100メッセージとする。
-
----
-
-## 22. Queueが満杯になった場合
-
-Queueが満杯の場合、Sensor Processの送信は失敗する。
-
-```text id="y2p1qu"
-Queue
-[100件]
-   ↓
-新しいSensorData
-   ↓
-送信失敗
-   ↓
-ログ
-   ↓
-次周期
-```
-
-Sensor ProcessはQueueの空きを無期限に待たない。
-
----
-
-## 23. Communication Processが停止した場合
-
-Communication Processが停止している場合でも、Sensor Processは動作を継続する。
-
-Queueに空きがある間はSensorDataを送信できる。
-
-```text id="q4h4eq"
-Sensor Process
-     ↓
-Message Queue
-     ↓
+```text
+Sensor Process停止
+  |
+  v
+新規SensorData生成停止
+  |
+  v
 Communication Process停止
 ```
 
-Queueが満杯になった場合は、新しいデータのQueue送信が失敗する。
+Sensor Processを先に停止し、その後Communication Processを停止する。
 
----
+Communication Process停止時にQueue内の未受信データをすべて送信し終える保証は設けない。未処理データはQueueが残っている間は保持されるが、永続保存は保証しない。
 
-## 24. Sensor Processが停止した場合
+### 7.4 systemdによる再起動
 
-Sensor Processが停止すると、新しいSensorDataは生成されなくなる。
+プロセスが異常終了した場合は、systemdのサービス設定に従って再起動する。
 
-Communication ProcessはQueueに残っているSensorDataを処理した後、次のデータを待機する。
+プログラム内リトライはセンサー読み取りや通信などの個別処理を対象とし、systemdによる再起動はプロセス自体の異常終了を対象とする。
 
-```text id="6g7h4a"
-Sensor Process停止
-      ↓
-新規データなし
-      ↓
-Queue内データ処理
-      ↓
-受信待ち
-```
+## 8. 上位設計・後続設計との対応
 
----
+本書は以下の設計内容を処理順序として整理したものである。
 
-## 25. Cloudflare Worker側の処理
+| 設計書 | 本書との対応 |
+|---|---|
+| 08_01_system_overview.md | プロセス構成・役割 |
+| 08_02_file_structure.md | 対象ファイル・クラス構成 |
+| 08_03_data_design.md | SensorData・データ識別 |
+| 08_04_sensor.md | センサー読み取り・Sensor Process |
+| 08_05_ipc.md | Message Queue送受信 |
+| 08_06_communication.md | HTTPS通信・Communication Process |
+| 08_07_cloudflare_client.md | CloudflareClient |
+| 08_08_error_retry.md | エラー処理・リトライ |
 
-Communication ProcessからHTTPS POSTされたSensorDataはCloudflare Workerで受信する。
-
-基本的な流れは以下とする。
-
-```text id="8z8zqf"
-Raspberry Pi
-      ↓
-HTTPS POST
-      ↓
-Cloudflare Worker
-      ↓
-データ確認
-      ↓
-D1へ保存
-```
-
-Cloudflare WorkerとD1の詳細処理は、Raspberry Pi側プログラム設計の対象外とする。
-
----
-
-## 26. D1への保存
-
-Cloudflare Workerは受信したSensorDataをD1へ保存する。
-
-保存対象：
-
-```text id="1g7a6w"
-data_id
-temperature
-humidity
-timestamp
-```
-
-D1では`data_id`を一意に扱う。
-
----
-
-## 27. 1件のデータの全体フロー
-
-SensorData 1件について、システム全体では以下のように流れる。
-
-```text id="o2z4c8"
-DHT11
- ↓
-温度・湿度取得
- ↓
-SensorData生成
- ↓
-data_id設定
- ↓
-timestamp設定
- ↓
-Message Queue
- ↓
-Communication Process
- ↓
-CloudflareClient
- ↓
-JSON生成
- ↓
-HTTPS POST
- ↓
-Cloudflare Worker
- ↓
-D1
-```
-
----
-
-## 28. 正常系の全体フロー
-
-正常時は以下の流れとなる。
-
-```text id="y3k0e1"
-Sensor Process
-      ↓
-DHT11読み取り成功
-      ↓
-SensorData生成
-      ↓
-Queue送信成功
-      ↓
-Communication Process
-      ↓
-SensorData受信
-      ↓
-HTTPS POST
-      ↓
-HTTP 2xx
-      ↓
-成功
-      ↓
-次のデータ
-```
-
----
-
-## 29. センサエラー時の全体フロー
-
-```text id="g4g2g3"
-Sensor Process
-      ↓
-DHT11読み取り
-      ↓
-失敗
-      ↓
-ログ出力
-      ↓
-5秒待機
-      ↓
-再度読み取り
-```
-
-この場合、Communication Processへデータは送信されない。
-
----
-
-## 30. 通信エラー時の全体フロー
-
-```text id="n1g3kw"
-SensorData
-      ↓
-Queue
-      ↓
-Communication Process
-      ↓
-HTTPS POST
-      ↓
-通信エラー
-      ↓
-1秒待機
-      ↓
-再送
-      ↓
-成功
-```
-
-再送時も同じSensorDataを使用する。
-
----
-
-## 31. HTTP 4xx時の全体フロー
-
-```text id="5e9m5n"
-HTTPS POST
-      ↓
-HTTP 4xx
-      ↓
-エラー記録
-      ↓
-リトライしない
-      ↓
-次のSensorData
-```
-
----
-
-## 32. HTTP 5xx時の全体フロー
-
-```text id="b2d1z6"
-HTTPS POST
-      ↓
-HTTP 5xx
-      ↓
-リトライ
-      ↓
-1秒
-      ↓
-再送
-```
-
-最大4回まで送信する。
-
----
-
-## 33. プロセス終了
-
-プロセスを終了する場合は、使用しているリソースを解放してから終了する。
-
-### Sensor Process
-
-```text id="7d9l0f"
-終了要求
-   ↓
-センサ終了処理
-   ↓
-Queueクローズ
-   ↓
-終了
-```
-
-### Communication Process
-
-```text id="z7w1j0"
-終了要求
-   ↓
-CloudflareClient終了処理
-   ↓
-Queueクローズ
-   ↓
-終了
-```
-
----
-
-## 34. systemdによる再起動
-
-プロセスが異常終了した場合は、systemdによる再起動を行う。
-
-対象サービス：
-
-```text id="1qf4ly"
-sensor-process.service
-communication-process.service
-```
-
-基本設定：
-
-```text id="f5m4qk"
-Restart=on-failure
-RestartSec=5s
-```
-
-これにより、プロセスが異常終了した場合は一定時間後に再起動する。
-
----
-
-## 35. systemdとプログラム内リトライの違い
-
-プログラム内のリトライとsystemdの再起動は役割が異なる。
-
-### プログラム内リトライ
-
-一時的な通信エラーなどに対して使用する。
-
-```text id="a2z2t5"
-通信失敗
- ↓
-1秒
- ↓
-再送
-```
-
-### systemd
-
-プロセス自体が異常終了した場合に使用する。
-
-```text id="8z3w8h"
-プロセス異常終了
- ↓
-systemd
- ↓
-5秒
- ↓
-プロセス再起動
-```
-
----
-
-## 36. プロセスフロー全体
-
-本システムの基本的な動作をまとめると以下となる。
-
-```text id="2o9v3q"
-                 ┌─────────────────┐
-                 │  Sensor Process │
-                 └────────┬────────┘
-                          │
-                       DHT11
-                          │
-                          ▼
-                    SensorData生成
-                          │
-                          ▼
-                   Message Queue
-                          │
-                          ▼
-              ┌──────────────────────┐
-              │ Communication Process│
-              └──────────┬───────────┘
-                         │
-                  CloudflareClient
-                         │
-                         ▼
-                    HTTPS POST
-                         │
-                         ▼
-                Cloudflare Worker
-                         │
-                         ▼
-                    Cloudflare D1
-```
-
----
-
-## 37. 設計上のポイント
-
-### 37.1 2プロセスを独立させる
-
-センサ処理と通信処理を分離する。
-
-### 37.2 SensorDataを一貫して引き渡す
-
-Sensor Processで生成したSensorDataを、Queue、Communication Process、CloudflareClientへ引き渡す。
-
-### 37.3 エラー処理を分散させすぎない
-
-センサエラーはSensor Process、通信エラーとリトライはCommunication Processで扱う。
-
-### 37.4 プロセス異常はsystemdで復旧する
-
-アプリケーション内のリトライと、プロセス再起動を役割分担する。
-
----
-
-## 38. 上位設計との対応
-
-本書は以下の設計を具体化する。
-
-* `03_software_architecture.md`
-
-  * プロセス構成
-  * データフロー
-
-* `04_data_ipc_communication.md`
-
-  * SensorData
-  * Message Queue
-  * HTTPS
-
-* `05_operation_recovery.md`
-
-  * エラー処理
-  * リトライ
-  * systemd再起動
-
-* `06_system_management_security.md`
-
-  * systemd
-  * 設定ファイル
-
----
-
-## 39. 次の設計書との関係
-
-最後の`08_10_source_mapping.md`では、ここまで定義したプログラム設計と、実際に作成するソースファイルを対応付ける。
-
-```text id="q6x2pb"
-プログラム設計
-      ↓
-08_10_source_mapping.md
-      ↓
-.h / .cpp / main.cpp
-      ↓
-実装
-```
-
----
-
-## 40. まとめ
-
-本システムは、Sensor ProcessとCommunication ProcessをMessage Queueで接続し、SensorDataをCloudflare Workerへ送信する。
-
-全体の基本フローは以下である。
-
-```text id="8qg9e4"
-DHT11
- ↓
-Sensor Process
- ↓
-SensorData
- ↓
-Message Queue
- ↓
-Communication Process
- ↓
-CloudflareClient
- ↓
-HTTPS
- ↓
-Cloudflare Worker
- ↓
-D1
-```
-
-正常時はこの流れを繰り返す。
-
-一時的なエラーが発生した場合は、定義された範囲でリトライする。
-
-プロセス自体が異常終了した場合は、systemdによる再起動で復旧する。
+次の`08_10_source_mapping.md`では、各設計内容と実装対象のソースファイルを対応付ける。

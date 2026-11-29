@@ -1,161 +1,215 @@
 # 08_06 通信処理設計
 
-## 1. 目的
+## 1. 目的・対象範囲
 
-本書では、Communication Processのプログラム設計を定義する。
+本書では、Communication Processの処理設計を定義する。
 
-Communication Processは、Message QueueからSensorDataを受信し、Cloudflare WorkerへHTTPSで送信する。
+Communication Processは、Message QueueからSensorDataを受信し、Cloudflare WorkerへHTTPS POSTで送信する。
 
-基本的な役割は以下である。
+対象範囲は以下とする。
+
+- 起動時の設定取得と初期化
+- Message QueueからのSensorData受信
+- CloudflareClientによるHTTP送信
+- HTTP通信結果の判定
+- 通信失敗時のリトライ
+- プロセス終了処理
+
+CloudflareClient内部のHTTP通信処理の詳細は、別途クラス詳細設計で定義する。
+
+## 2. Communication Processの役割と責務
+
+### 2.1 Communication Processの役割
+
+Communication Processは、Sensor Processから受け取ったSensorDataをCloudflare Workerへ送信する。
+
+基本的な処理の流れは以下のとおり。
 
 ```text
+Sensor Process
+      |
+      v
 Message Queue
-      ↓
+      |
+      v
 Communication Process
-      ↓
+      |
+      v
+CloudflareClient
+      |
+      v
+HTTPS POST
+      |
+      v
 Cloudflare Worker
 ```
 
----
-
-## 2. Communication Processの役割
+### 2.2 Communication Processの責務
 
 Communication Processは以下を担当する。
 
-* Message QueueからSensorDataを受信する
-* 受信したSensorDataをCloudflareClientへ渡す
-* Cloudflare WorkerへのHTTP通信を実行する
-* 通信結果を確認する
-* 必要に応じて再送する
-* 通信関連のログを出力する
+- 環境変数から通信設定を取得する
+- Message Queueをオープンする
+- CloudflareClientを初期化する
+- Message QueueからSensorDataを受信する
+- CloudflareClientを呼び出してデータを送信する
+- 通信結果に応じてリトライを制御する
+- 終了要求を受け付けて終了処理を行う
 
----
+### 2.3 Communication Processが担当しない処理
 
-## 3. Communication Processが担当しない処理
+以下は担当しない。
 
-Communication Processは以下の処理を直接担当しない。
+- DHT11からのデータ取得
+- GPIO制御
+- SensorDataの生成
+- `data_id`の新規生成
+- `timestamp`の新規生成
+- D1への直接アクセス
+- ブラウザへのデータ表示
 
-* DHT11からのデータ取得
-* GPIO制御
-* SensorDataの生成
-* `data_id`の新規生成
-* `timestamp`の新規生成
-* D1への直接アクセス
-* ブラウザへのデータ表示
+SensorDataの生成はSensor Process、データ保存はCloudflare Worker側が担当する。
 
-これらは別のコンポーネントが担当する。
+## 3. 対象ファイルとクラス構成
 
----
+### 3.1 対象ファイル
 
-## 4. Communication Processのファイル
+| ファイル | 役割 |
+|---|---|
+| `src/communication/main.cpp` | Communication Processのメイン処理 |
+| `include/communication/CloudflareClient.h` | CloudflareClientのクラス宣言 |
+| `src/communication/CloudflareClient.cpp` | CloudflareClientの実装 |
+| `include/ipc/SensorDataMessageQueue.h` | Message Queue操作クラスの宣言 |
+| `src/ipc/SensorDataMessageQueue.cpp` | Message Queue操作クラスの実装 |
+| `include/common/SensorData.h` | SensorDataのデータ構造 |
 
-対象ファイルは以下とする。
+### 3.2 クラスの責務分担
+
+| クラス・ファイル | 担当する処理 |
+|---|---|
+| `main.cpp` | 起動・終了、受信、送信呼び出し、リトライ制御 |
+| `SensorDataMessageQueue` | Message Queueのオープン、受信、クローズ |
+| `CloudflareClient` | JSON生成、HTTP通信、HTTPステータス取得、通信エラー判定 |
+
+`main.cpp`はHTTP通信ライブラリの詳細を直接扱わない。
+
+HTTP通信に必要な処理はCloudflareClientに集約する。
+
+## 4. 起動時の初期化処理
+
+### 4.1 シグナルハンドラーの登録
+
+起動時にSIGINTとSIGTERMのシグナルハンドラーを登録する。
+
+シグナルを受信した場合は、終了要求フラグを設定する。
+
+シグナルハンドラー内では、通信処理やリソース解放などの終了処理を実行しない。
+
+### 4.2 環境変数の取得
+
+以下の環境変数から通信設定を取得する。
+
+| 環境変数 | 用途 |
+|---|---|
+| `CLOUDFLARE_WORKER_URL` | Cloudflare Workerの送信先URL |
+| `CLOUDFLARE_SHARED_SECRET` | Worker認証用の共有シークレット |
+
+実際の設定ファイルは以下とする。
 
 ```text
-include/
-└── communication/
-    └── CloudflareClient.h
-
-src/
-└── communication/
-    ├── main.cpp
-    └── CloudflareClient.cpp
+/etc/raspberry-pi-edge-iot/communication.env
 ```
 
-また、IPC処理には以下を使用する。
+環境変数が未設定、または空文字列の場合は初期化失敗としてプロセスを終了する。
 
-```text
-include/
-└── ipc/
-    └── SensorDataMessageQueue.h
+共有シークレットをログへ出力してはならない。
 
-src/
-└── ipc/
-    └── SensorDataMessageQueue.cpp
-```
+### 4.3 Message Queueの初期化
 
----
+SensorDataMessageQueueを生成し、既存のMessage Queueをオープンする。
 
-## 5. Communication Processの基本処理
+Queueが存在しない場合、Communication ProcessはQueueを作成しない。
 
-Communication Processの基本的な処理順序は以下とする。
+オープン失敗時の再試行については、08_05の設計方針に従う。
+
+### 4.4 CloudflareClientの初期化
+
+取得したWorker URLとShared SecretをCloudflareClientのコンストラクタへ渡す。
+
+続いて `initialize()` を呼び出す。
+
+初期化に失敗した場合はエラーを記録し、Message Queueをクローズしてプロセスを終了する。
+
+### 4.5 初期化の処理順序
 
 ```text
 Communication Process起動
-        ↓
-設定読み込み
-        ↓
+        |
+        v
+シグナルハンドラー登録
+        |
+        v
+環境変数取得
+        |
+        v
 Message Queue初期化
-        ↓
+        |
+        v
+CloudflareClient生成
+        |
+        v
 CloudflareClient初期化
-        ↓
-SensorData受信待ち
-        ↓
-SensorData受信
-        ↓
-Cloudflare Workerへ送信
-        ↓
-結果確認
-        ↓
-次のSensorData受信待ち
+        |
+        v
+メインループ開始
 ```
 
----
+## 5. SensorDataの受信とHTTP送信
 
-## 6. Message Queueからの受信
+### 5.1 メインループ
 
-Communication ProcessはMessage QueueからSensorDataを受信する。
+初期化成功後、終了要求が設定されるまで以下の処理を繰り返す。
 
-データを受信するまで待機する。
+1. Message QueueからSensorDataを受信する。
+2. 受信に失敗した場合は終了要求の有無を確認する。
+3. 終了要求がなければエラーを記録し、次の受信処理へ進む。
+4. 受信成功後、終了要求の有無を確認する。
+5. 終了要求がなければCloudflareClientで送信する。
+6. 送信結果に応じてリトライを制御する。
+7. 次のSensorDataの受信へ進む。
 
-```text
-Queue
-  ↓
-SensorData受信
-  ↓
-Communication Process
+### 5.2 SensorDataの扱い
+
+受信するSensorDataは以下の4項目を持つ。
+
+| 項目 | 型 | 用途 |
+|---|---|---|
+| `data_id` | `std::uint64_t` | データ識別子 |
+| `temperature` | `double` | 温度 |
+| `humidity` | `double` | 湿度 |
+| `timestamp` | `std::int64_t` | センサー取得時刻 |
+
+Communication ProcessはSensorDataの値を変更しない。
+
+`data_id`と`timestamp`も新たに生成しない。
+
+### 5.3 HTTP送信
+
+CloudflareClientの以下の関数を呼び出す。
+
+```cpp
+bool sendSensorData(const SensorData& data);
 ```
 
-受信したSensorDataは、そのまま通信処理へ渡す。
-
----
-
-## 7. SensorDataの扱い
-
-Communication Processが受信するSensorDataは以下の4項目を持つ。
-
-```text
-temperature
-humidity
-timestamp
-data_id
-```
-
-Communication Processでは、これらの値をCloudflare Workerへ送信する。
-
----
-
-## 8. HTTP通信
-
-Communication ProcessはCloudflare WorkerへHTTPS POSTを行う。
-
-送信先は以下とする。
-
-```text
-https://raspi-iot.yujimasuda77777.workers.dev/
-```
+送信先URLは環境変数 `CLOUDFLARE_WORKER_URL` から取得した値とする。
 
 HTTPメソッドはPOSTを使用する。
 
-```text
-POST /
-```
+HTTP通信とJSON生成はCloudflareClientが担当する。
 
----
+### 5.4 JSONデータ
 
-## 9. POSTデータ
-
-Cloudflare Workerへ送信するJSONは以下の形式とする。
+送信するJSONは以下の形式とする。
 
 ```json
 {
@@ -166,532 +220,211 @@ Cloudflare Workerへ送信するJSONは以下の形式とする。
 }
 ```
 
-SensorDataの内容をJSONへ変換して送信する。
+SensorDataとJSONの対応は以下のとおり。
 
----
-
-## 10. SensorDataからJSONへの変換
-
-変換関係は以下とする。
-
-| SensorData    | JSON          |
-| ------------- | ------------- |
-| `data_id`     | `data_id`     |
+| SensorData | JSON |
+|---|---|
+| `data_id` | `data_id` |
 | `temperature` | `temperature` |
-| `humidity`    | `humidity`    |
-| `timestamp`   | `timestamp`   |
+| `humidity` | `humidity` |
+| `timestamp` | `timestamp` |
 
-値の意味は変換しない。
+温度と湿度は小数点以下1桁で出力する。
 
----
+JSONの数値は08_03で定義した安全な数値範囲を満たすこと。
 
-## 11. HTTPヘッダー
+### 5.5 HTTPヘッダー
 
-HTTP POSTでは、JSONデータを送信することを示す。
+以下のHTTPヘッダーを使用する。
 
-主なヘッダーは以下とする。
+| ヘッダー | 値 |
+|---|---|
+| `Content-Type` | `application/json` |
+| `X-Edge-IoT-Shared-Secret` | 環境変数から取得した共有シークレット |
 
-```text
-Content-Type: application/json
-```
+共有シークレットはHTTPヘッダーに設定し、ログには出力しない。
 
-また、Cloudflare Workerとの通信には共有シークレットを使用する。
+## 6. HTTP通信結果の判定
 
-```text
-X-Edge-IoT-Shared-Secret: <secret>
-```
+### 6.1 判定方法
 
----
+CloudflareClientの `sendSensorData()` の戻り値で送信成功・失敗を判定する。
 
-## 12. 共有シークレット
+失敗した場合は、`isRetryableError()` によって再送対象かどうかを確認する。
 
-共有シークレットはソースコードに直接記述しない。
+HTTPステータスコードは `getLastHttpStatusCode()` で取得できる。
 
-Raspberry Pi側では環境変数から取得する。
+### 6.2 HTTPステータスによる判定
 
-環境変数名：
+| HTTPステータス | 判定 | 動作 |
+|---|---|---|
+| 2xx | 成功 | 次のSensorDataを受信 |
+| 4xx | 失敗 | リトライしない |
+| 5xx | 失敗 | リトライする |
+| その他 | 失敗 | リトライしない |
 
-```text
-CLOUDFLARE_SHARED_SECRET
-```
+HTTP 2xxの場合は送信成功とする。
 
-実際の設定ファイル：
+HTTP 5xxの場合は一時的なサーバー側エラーの可能性があるため、リトライ対象とする。
 
-```text
-/etc/raspberry-pi-edge-iot/communication.env
-```
+HTTP 4xxおよびその他のHTTPステータスはリトライ対象外とする。
 
-Git管理対象には実際のシークレットを保存しない。
+### 6.3 通信エラー
 
----
+libcurlによる通信処理が失敗した場合は、リトライ対象とする。
 
-## 13. 通信設定
+対象となる例は以下のとおり。
 
-Cloudflare WorkerのURLや共有シークレットなど、通信に必要な設定はプログラム本体と分離する。
+- DNS解決失敗
+- TCP接続失敗
+- TLS接続失敗
+- 接続タイムアウト
+- 通信タイムアウト
+- その他のlibcurl通信エラー
 
-設定値の例は以下のファイルで管理する。
+### 6.4 タイムアウト
 
-```text
-config/
-└── communication.env.example
-```
+HTTP通信には以下のタイムアウトを設定する。
 
-実際のシークレットはRaspberry Pi上の設定ファイルに設定する。
+| 設定 | 値 |
+|---|---:|
+| 通信全体のタイムアウト | 5秒 |
+| 接続確立のタイムアウト | 5秒 |
 
----
+libcurlの通信全体のタイムアウトは5秒とする。
 
-## 14. CloudflareClientの役割
+接続確立のタイムアウトも5秒とし、接続処理が長時間継続しないようにする。
 
-Communication ProcessからHTTP通信の詳細を分離するため、`CloudflareClient`を使用する。
+## 7. リトライ・終了処理
 
-```text
-Communication Process
-        ↓
-CloudflareClient
-        ↓
-HTTPS
-        ↓
-Cloudflare Worker
-```
+### 7.1 リトライ回数
 
-Communication ProcessはHTTPライブラリの細かな処理を直接扱わない。
+初回送信を含め、最大4回送信する。
 
----
+内訳は以下のとおり。
 
-## 15. Communication ProcessとCloudflareClientの責務分担
+- 初回送信：1回
+- リトライ：最大3回
 
-### Communication Process
+### 7.2 リトライ待機時間
 
-担当：
+リトライ前の待機時間は以下とする。
 
-* SensorDataの受信
-* CloudflareClientの呼び出し
-* 通信結果の判断
-* リトライ制御
-* 処理全体のループ
+| 送信結果 | 次の送信までの待機時間 |
+|---|---:|
+| 初回送信失敗 | 1秒 |
+| 1回目のリトライ失敗 | 2秒 |
+| 2回目のリトライ失敗 | 4秒 |
+| 3回目のリトライ失敗 | 再送しない |
 
-### CloudflareClient
+待機時間は1秒、2秒、4秒の順に設定する。
 
-担当：
+### 7.3 リトライ処理
 
-* HTTP通信
-* JSON生成
-* HTTPヘッダー設定
-* HTTPS接続
-* HTTPステータス取得
-* HTTP通信エラーの取得
+リトライ対象のエラーが発生した場合は、最大回数に達するまで同じSensorDataを再送する。
 
----
-
-## 16. 通信結果の確認
-
-Cloudflare Workerへの送信後、HTTPステータスを確認する。
-
-基本的な考え方は以下とする。
+処理の流れは以下のとおり。
 
 ```text
-HTTP通信
-   ↓
-ステータス確認
-   │
-   ├─ 2xx → 成功
-   │
-   ├─ 4xx → 基本的に再送しない
-   │
-   └─ 5xx → 再送
+初回送信
+   |
+   +---- 成功 ----> 次のデータ
+   |
+   +---- 失敗
+           |
+           v
+      再送対象か確認
+           |
+      +---- 対象外 ----> 次のデータ
+      |
+      +---- 対象
+              |
+              v
+         待機して再送
+              |
+              v
+         最大4回まで繰り返す
+              |
+              v
+         すべて失敗
+              |
+              v
+         エラー記録・データ破棄
 ```
 
-通信そのものに失敗した場合も、再送対象とする。
+### 7.4 リトライ時のデータ
 
----
+リトライ時には同じSensorDataを使用する。
 
-## 17. HTTP 2xxの場合
+以下の値を変更してはならない。
 
-HTTPステータスが2xxの場合、送信成功とする。
+- `data_id`
+- `temperature`
+- `humidity`
+- `timestamp`
 
-```text
-POST
- ↓
-HTTP 2xx
- ↓
-送信成功
- ↓
-次のSensorDataを受信
-```
+リトライのためにSensorDataを新しく生成しない。
 
-正常に送信できたSensorDataは、Communication Process内で再送しない。
+### 7.5 リトライ失敗時の動作
 
----
+最大リトライ回数まで送信しても成功しない場合は、エラーをログへ出力する。
 
-## 18. HTTP 4xxの場合
+そのSensorDataの処理を終了し、次のSensorDataの受信へ進む。
 
-HTTPステータスが4xxの場合、基本的には再送しない。
+送信に失敗したSensorDataをローカルファイルなどへ保存する機能は設けない。
 
-4xxは、送信内容や認証など、送信側の条件によるエラーである可能性があるためである。
+したがって、すべてのリトライに失敗したデータは破棄される。
 
-```text
-POST
- ↓
-HTTP 4xx
- ↓
-送信失敗
- ↓
-再送しない
- ↓
-次のSensorData
-```
+### 7.6 終了要求の確認
 
-具体的なエラー分類は`08_08_error_retry.md`で定義する。
+SIGINTまたはSIGTERMを受信した場合は終了要求フラグを設定する。
 
----
+メインループでは終了要求を確認し、終了処理へ移行する。
 
-## 19. HTTP 5xxの場合
+リトライ待機中も1秒ごとに終了要求を確認する。
 
-HTTPステータスが5xxの場合、Cloudflare Worker側の一時的なエラーである可能性があるため、再送対象とする。
+終了要求が設定された場合は、残りのリトライを実行しない。
 
-```text
-POST
- ↓
-HTTP 5xx
- ↓
-再送
-```
+HTTP通信の実行中に終了要求が発生した場合は、通信処理の終了後に終了要求を確認する。HTTP通信には最大5秒のタイムアウトを設定する。
 
-再送回数や待ち時間については`08_08_error_retry.md`で定義する。
+### 7.7 Queue受信中の終了
 
----
+Message Queueの受信処理はブロッキング処理である。
 
-## 20. 通信エラーの場合
+SIGINTまたはSIGTERMによって受信処理が中断された場合は、終了要求の有無を確認する。
 
-以下のような通信エラーが発生した場合は、再送対象とする。
+終了要求が設定されている場合は、メインループを終了する。
 
-* DNS解決失敗
-* TCP接続失敗
-* TLS接続失敗
-* 接続タイムアウト
-* レスポンスタイムアウト
-* その他の一時的な通信エラー
+### 7.8 終了処理
 
-基本的な処理は以下とする。
+終了時には以下を行う。
 
-```text
-通信
- ↓
-通信エラー
- ↓
-再送判定
- ↓
-再送
-```
+1. メインループを終了する。
+2. Message Queueをクローズする。
+3. 終了ログを出力する。
+4. プロセスを終了する。
 
----
+Message Queueのクローズには `mq_close()` を使用する。
 
-## 21. HTTPタイムアウト
+通常の終了処理では `mq_unlink()` を実行しない。
 
-HTTP通信にはタイムアウトを設定する。
+Queue自体は削除せず、POSIX Message Queueの存続ルールに従う。
 
-設計上のHTTPタイムアウトは5秒とする。
+CloudflareClientのlibcurl関連リソースの解放方法は、CloudflareClientのクラス詳細設計で定義する。
 
-通信処理が無期限に待機することを防ぐ。
+## 8. 上位設計・後続設計との対応
 
-```text
-HTTP開始
-   ↓
-最大5秒
-   ↓
-応答なし
-   ↓
-タイムアウト
-```
+| 設計書 | 関連内容 |
+|---|---|
+| 08_01 | プログラム全体の構成とプロセス間連携 |
+| 08_02 | ファイル構成とクラス配置 |
+| 08_03 | SensorDataのデータ構造とJSON形式 |
+| 08_05 | Message Queueの受信処理 |
+| 08_07 | CloudflareClientのクラス詳細設計 |
+| 08_08 | エラー処理とリトライ |
+| 08_09 | ログ出力 |
+| 08_10 | 動作確認・検証 |
 
----
+本書ではCommunication Process全体の処理順序と責務を定義する。
 
-## 22. リトライ
-
-通信エラーやHTTP 5xxが発生した場合は、同じSensorDataを再送する。
-
-再送時に新しいSensorDataを生成してはいけない。
-
-```text
-data_id = 10
-      ↓
-1回目送信
-      ↓
-失敗
-      ↓
-data_id = 10
-      ↓
-再送
-```
-
-同じデータを同じ`data_id`で送信する。
-
----
-
-## 23. リトライ時の注意
-
-リトライによって以下の値を変更しない。
-
-```text
-data_id
-temperature
-humidity
-timestamp
-```
-
-再送は「同じSensorDataをもう一度送る」処理とする。
-
----
-
-## 24. Cloudflare Workerからの応答
-
-Cloudflare WorkerからHTTPレスポンスを受信する。
-
-Communication Processでは、主にHTTPステータスを使用して送信結果を判断する。
-
-Workerから返される本文については、必要に応じてログへ出力する。
-
-ただし、共有シークレットなどの機密情報をログへ出力してはいけない。
-
----
-
-## 25. 通信成功後の処理
-
-SensorDataの送信が成功した場合、Communication Processは次のSensorDataを受信する。
-
-```text
-SensorData受信
-      ↓
-HTTP送信
-      ↓
-成功
-      ↓
-次のSensorData受信
-```
-
-Communication Processは、送信成功したデータをローカルに保存しない。
-
-データの永続保存はCloudflare D1側で行う。
-
----
-
-## 26. 通信失敗後の処理
-
-再送対象のエラーの場合は、定義された回数まで再送する。
-
-すべての再送に失敗した場合は、エラーをログへ出力して、そのSensorDataの処理を終了する。
-
-```text
-送信
- ↓
-失敗
- ↓
-再送
- ↓
-失敗
- ↓
-再送
- ↓
-すべて失敗
- ↓
-エラー記録
- ↓
-次のSensorData
-```
-
-具体的な回数と待ち時間は`08_08_error_retry.md`で定義する。
-
----
-
-## 27. Communication Processのメインループ
-
-`main.cpp`では、以下の処理を繰り返す。
-
-```text
-while
-  ↓
-QueueからSensorData受信
-  ↓
-CloudflareClientで送信
-  ↓
-通信結果確認
-  ↓
-必要ならリトライ
-  ↓
-次のSensorData受信
-```
-
-通信処理の詳細はCloudflareClientへ分離する。
-
----
-
-## 28. Communication Processの責務範囲
-
-Communication Processの責務をまとめると以下となる。
-
-```text
-Message Queue
-      ↓
-SensorData受信
-      ↓
-送信判断
-      ↓
-CloudflareClient
-      ↓
-HTTP POST
-      ↓
-結果確認
-      ↓
-リトライ判断
-```
-
----
-
-## 29. 通信処理で変更しないデータ
-
-Communication Processは、通信のためにSensorDataの値を変更しない。
-
-以下の値は維持する。
-
-```text
-temperature
-humidity
-timestamp
-data_id
-```
-
-JSONへの変換はデータ形式の変換であり、SensorData自体を書き換えるものではない。
-
----
-
-## 30. 通信処理とデータ保存の分離
-
-Communication ProcessはCloudflare Workerへデータを送信する。
-
-Cloudflare Workerは受信したデータをD1へ保存する。
-
-したがって、Raspberry Pi側の役割は以下となる。
-
-```text
-SensorData
-   ↓
-HTTPS POST
-   ↓
-Cloudflare Worker
-   ↓
-D1
-```
-
-Communication ProcessがD1へ直接接続することはない。
-
----
-
-## 31. Communication Processの終了
-
-Communication Processを終了する場合は、以下のリソースを適切に終了する。
-
-* Message Queue
-* CloudflareClient
-* HTTP通信関連リソース
-
-正常終了時には必要な終了処理を行ってからプロセスを終了する。
-
----
-
-## 32. 設計上のポイント
-
-Communication Processでは以下を基本方針とする。
-
-### 32.1 センサ処理と通信処理を分離する
-
-Communication ProcessはDHT11を直接扱わない。
-
-### 32.2 HTTP処理をCloudflareClientへ分離する
-
-Communication Processは通信ライブラリの詳細を意識しない。
-
-### 32.3 SensorDataを維持する
-
-通信処理によってSensorDataの値を変更しない。
-
-### 32.4 通信失敗時に再送する
-
-一時的な通信障害やHTTP 5xxを想定して再送する。
-
-### 32.5 無期限に待機しない
-
-HTTP通信には5秒のタイムアウトを設定する。
-
----
-
-## 33. 上位設計との対応
-
-本書は以下の設計を具体化する。
-
-* `03_software_architecture.md`
-
-  * Communication Process
-  * Cloudflare Workerとの通信
-
-* `04_data_ipc_communication.md`
-
-  * HTTPS通信
-  * JSONデータ
-
-* `05_operation_recovery.md`
-
-  * 通信失敗
-  * リトライ
-  * タイムアウト
-
-* `06_system_management_security.md`
-
-  * 共有シークレット
-  * 設定ファイル
-
----
-
-## 34. 次の設計書との関係
-
-次の`08_07_cloudflare_client.md`では、Communication Processから呼び出されるCloudflareClientについて、クラスの責務と処理内容を具体化する。
-
-```text
-08_05_ipc
-      ↓
-Communication Process
-      ↓
-08_06_communication
-      ↓
-CloudflareClient
-      ↓
-08_07_cloudflare_client
-```
-
----
-
-## 35. まとめ
-
-Communication Processは、Message Queueから受信したSensorDataをCloudflare WorkerへHTTPS POSTする。
-
-基本的な処理は以下である。
-
-```text
-Message Queue
-      ↓
-SensorData受信
-      ↓
-CloudflareClient
-      ↓
-HTTPS POST
-      ↓
-Cloudflare Worker
-      ↓
-結果確認
-      ↓
-成功 → 次のデータ
-失敗 → 必要に応じて再送
-```
-
-Communication Processは、センサ処理とHTTP通信の間をつなぐ役割を持つ。
-
-HTTP通信そのものの詳細はCloudflareClientへ分離する。
+CloudflareClient内部のメンバー変数、関数、libcurlの設定・解放処理は、08_07で定義する。

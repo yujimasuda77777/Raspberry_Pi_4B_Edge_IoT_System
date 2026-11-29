@@ -1,529 +1,463 @@
 # 08_10 ソース対応設計
 
-## 1. 目的
+## 1. 目的・対象範囲
 
-本書では、これまでに定義したプログラム設計と、実際に作成するソースファイルとの対応関係を定義する。
+### 1.1 目的
 
-設計書を見たときに、
+本書では、08_01～08_09で定義したプログラム設計と、C++ソースファイルの対応関係を定義する。
 
-* どのファイルを作るのか
-* そのファイルは何を担当するのか
-* どのクラスを作るのか
-* どの処理をどこに実装するのか
+実装時に、以下が分かることを目的とする。
 
-が分かることを目的とする。
+- どのファイルに処理を実装するか
+- 各ファイルが何を担当するか
+- 各クラスとプロセスの責務
+- 設計内容を確認する際に参照する設計書
+
+本書は新しい機能仕様を定義するものではなく、既存のプログラム設計とソースファイルを対応付けるものである。
+
+### 1.2 対象範囲
+
+対象はRaspberry Pi 4B上で動作する以下のC++プログラムとする。
+
+- Sensor Process
+- Communication Process
+- Dht11Sensor
+- SensorDataMessageQueue
+- CloudflareClient
+- SensorData
+
+Cloudflare Worker、Cloudflare D1、ブラウザ側の実装は対象外とする。
 
 ---
 
-## 2. 対象ソース構成
+## 2. プロジェクトのファイル構成
 
-基本的なソース構成は以下とする。
+### 2.1 ソースファイル構成
 
 ```text
-include/
-├── common/
-│   └── SensorData.h
+Raspberry_Pi_4B_Edge_IoT_System/
 │
-├── ipc/
-│   └── SensorDataMessageQueue.h
+├── include/
+│   ├── common/
+│   │   └── SensorData.h
+│   │
+│   ├── sensor/
+│   │   └── Dht11Sensor.h
+│   │
+│   ├── ipc/
+│   │   └── SensorDataMessageQueue.h
+│   │
+│   └── communication/
+│       └── CloudflareClient.h
 │
-├── sensor/
-│   └── Dht11Sensor.h
+├── src/
+│   ├── sensor/
+│   │   ├── main.cpp
+│   │   └── Dht11Sensor.cpp
+│   │
+│   ├── ipc/
+│   │   └── SensorDataMessageQueue.cpp
+│   │
+│   └── communication/
+│       ├── main.cpp
+│       └── CloudflareClient.cpp
 │
-└── communication/
-    └── CloudflareClient.h
-
-
-src/
-├── sensor/
-│   ├── main.cpp
-│   └── Dht11Sensor.cpp
+├── config/
+│   └── communication.env.example
 │
-├── communication/
-│   ├── main.cpp
-│   └── CloudflareClient.cpp
+├── systemd/
+│   ├── sensor-process.service
+│   └── communication-process.service
 │
-└── ipc/
-    └── SensorDataMessageQueue.cpp
+└── CMakeLists.txt
 ```
+
+### 2.2 ファイルの種類
+
+| ディレクトリ・ファイル | 役割 |
+|---|---|
+| `include/` | ヘッダファイルを格納する |
+| `src/` | C++の実装ファイルを格納する |
+| `config/` | 設定ファイルのサンプルを格納する |
+| `systemd/` | systemdサービス定義を格納する |
+| `CMakeLists.txt` | ビルド対象とライブラリを定義する |
+
+### 2.3 ヘッダとcppの対応
+
+クラスの宣言と実装は、原則として以下のように分ける。
+
+| ヘッダ | 実装 |
+|---|---|
+| `include/sensor/Dht11Sensor.h` | `src/sensor/Dht11Sensor.cpp` |
+| `include/ipc/SensorDataMessageQueue.h` | `src/ipc/SensorDataMessageQueue.cpp` |
+| `include/communication/CloudflareClient.h` | `src/communication/CloudflareClient.cpp` |
+
+`SensorData.h`は共通データ構造の定義であり、対応するcppファイルは作成しない。
 
 ---
 
-## 3. ファイルの役割
+## 3. 各ソースファイルの役割
 
-各ファイルの基本的な役割を以下とする。
+### 3.1 SensorData.h
 
-| ファイル                         | 主な役割                       |
-| ---------------------------- | -------------------------- |
-| `SensorData.h`               | SensorData構造体の定義           |
-| `SensorDataMessageQueue.h`   | Message Queueクラスの宣言        |
-| `SensorDataMessageQueue.cpp` | Message Queueクラスの実装        |
-| `Dht11Sensor.h`              | DHT11クラスの宣言                |
-| `Dht11Sensor.cpp`            | DHT11クラスの実装                |
-| `sensor/main.cpp`            | Sensor Process全体の制御        |
-| `CloudflareClient.h`         | CloudflareClientクラスの宣言     |
-| `CloudflareClient.cpp`       | HTTPS通信の実装                 |
-| `communication/main.cpp`     | Communication Process全体の制御 |
+**ファイル：** `include/common/SensorData.h`
 
----
+Sensor ProcessとCommunication Processの間で受け渡すデータ構造を定義する。
 
-## 4. SensorData
+構成するメンバーは以下の4項目とする。
 
-### 対応ファイル
+| メンバー | 型 | 内容 |
+|---|---|---|
+| `temperature` | `double` | 温度 |
+| `humidity` | `double` | 湿度 |
+| `timestamp` | `std::int64_t` | UTC基準のUnix時間（秒） |
+| `data_id` | `std::uint64_t` | センサデータ識別ID |
 
-```text
-include/common/SensorData.h
-```
+センサ読み取りやQueue送受信などの処理は実装しない。
 
-### 役割
+詳細は `08_03_data_design.md` を参照する。
 
-プロセス間で受け渡すSensorDataのデータ構造を定義する。
+### 3.2 Dht11Sensor.h / Dht11Sensor.cpp
 
-基本構造：
+**ヘッダ：** `include/sensor/Dht11Sensor.h`
 
-```text
-SensorData
-├── temperature
-├── humidity
-├── timestamp
-└── data_id
-```
+**実装：** `src/sensor/Dht11Sensor.cpp`
 
-SensorData自体には、センサ処理や通信処理を実装しない。
+DHT11のGPIO制御と温度・湿度の読み取りを担当する。
 
----
+主な処理は以下とする。
 
-## 5. SensorDataMessageQueue
+- GPIOの初期化
+- GPIOの入出力設定
+- DHT11への読み取り要求
+- 40bitデータの取得
+- チェックサム確認
+- 温度・湿度の取得
+- GPIOリソースの解放
 
-### 対応ファイル
+Message Queueへの送信、data_id生成、timestamp管理、HTTPS通信、通信リトライは担当しない。
 
-```text
-include/ipc/SensorDataMessageQueue.h
-src/ipc/SensorDataMessageQueue.cpp
-```
+詳細は `08_04_sensor.md` を参照する。
 
-### 役割
+### 3.3 SensorDataMessageQueue.h / SensorDataMessageQueue.cpp
 
-POSIX Message Queueを扱う。
+**ヘッダ：** `include/ipc/SensorDataMessageQueue.h`
 
-主な処理：
+**実装：** `src/ipc/SensorDataMessageQueue.cpp`
 
-```text
-Queue
-├── open
-├── send
-├── receive
-└── close
-```
+POSIX Message Queueの操作を担当する。
 
-Message QueueのOS依存処理をこのクラスにまとめる。
+主な処理は以下とする。
 
----
+- Queueの作成またはオープン
+- SensorDataの送信
+- SensorDataの受信
+- Queueのクローズ
+- 必要に応じたQueueの削除
 
-## 6. SensorDataMessageQueueとプロセスの関係
-
-Sensor Processでは主に送信側として使用する。
+Queue名は以下とする。
 
 ```text
-sensor/main.cpp
-      ↓
-SensorDataMessageQueue
-      ↓
-POSIX Message Queue
+/raspberry_pi_edge_iot_sensor_data
 ```
 
-Communication Processでは受信側として使用する。
+Queueの最大メッセージ数は100、メッセージサイズは `sizeof(SensorData)` とする。
 
-```text
-POSIX Message Queue
-      ↓
-SensorDataMessageQueue
-      ↓
-communication/main.cpp
-```
+通常のプロセス終了時には `mq_close()` を行い、`mq_unlink()` は行わない。
 
----
+Queueの作成・オープンの役割分担は以下とする。
 
-## 7. Dht11Sensor
+- Sensor Process：Queueを作成またはオープンする
+- Communication Process：既存のQueueをオープンする
 
-### 対応ファイル
+詳細は `08_05_ipc.md` を参照する。
 
-```text
-include/sensor/Dht11Sensor.h
-src/sensor/Dht11Sensor.cpp
-```
+### 3.4 Sensor Process main.cpp
 
-### 役割
+**ファイル：** `src/sensor/main.cpp`
 
-DHT11から温度・湿度を取得する。
+Sensor Process全体の処理制御を担当する。
 
-基本的な責務：
+主な処理は以下とする。
 
-```text
-GPIO初期化
-   ↓
-DHT11読み取り
-   ↓
-温度・湿度取得
-   ↓
-GPIO終了
-```
+- シグナル処理の初期化
+- Dht11Sensorの初期化
+- SensorDataMessageQueueの初期化
+- センサ読み取り処理の周期制御
+- SensorDataの生成
+- data_idの管理
+- timestampの設定
+- Queueへの送信
+- エラー処理
+- 終了処理
 
----
+DHT11のGPIO操作そのものはDht11Sensorに任せる。
 
-## 8. Dht11Sensorが担当しない処理
+### 3.5 CloudflareClient.h / CloudflareClient.cpp
 
-Dht11Sensorは以下を担当しない。
+**ヘッダ：** `include/communication/CloudflareClient.h`
 
-* Message Queue送信
-* `data_id`生成
-* `timestamp`管理
-* HTTPS通信
-* Cloudflare Worker通信
-* リトライ制御
-* systemd制御
-
-これらはそれぞれ担当する場所で処理する。
-
----
-
-## 9. Sensor Process main.cpp
-
-### 対応ファイル
-
-```text
-src/sensor/main.cpp
-```
-
-### 役割
-
-Sensor Process全体の処理を制御する。
-
-主な処理：
-
-```text
-Sensor Process起動
-      ↓
-Dht11Sensor初期化
-      ↓
-Message Queue初期化
-      ↓
-5秒周期処理
-      ↓
-DHT11読み取り
-      ↓
-SensorData生成
-      ↓
-Queue送信
-      ↓
-繰り返し
-```
-
----
-
-## 10. Sensor Process main.cppとDht11Sensor.cppの分担
-
-処理の流れと実装場所を分ける。
-
-| 処理           | 実装場所                           |
-| ------------ | ------------------------------ |
-| DHT11のGPIO処理 | `Dht11Sensor.cpp`              |
-| 温度・湿度の取得     | `Dht11Sensor.cpp`              |
-| センサ初期化       | `Dht11Sensor.cpp`              |
-| SensorData生成 | `sensor/main.cpp`              |
-| data_id管理    | `sensor/main.cpp`              |
-| timestamp取得  | `sensor/main.cpp`              |
-| Queue送信      | `sensor/main.cpp`からQueueクラスを使用 |
-| 5秒周期制御       | `sensor/main.cpp`              |
-
----
-
-## 11. Communication Process main.cpp
-
-### 対応ファイル
-
-```text
-src/communication/main.cpp
-```
-
-### 役割
-
-Communication Process全体の処理を制御する。
-
-基本フロー：
-
-```text
-Communication Process起動
-      ↓
-設定読み込み
-      ↓
-Message Queue初期化
-      ↓
-CloudflareClient初期化
-      ↓
-Queue受信待ち
-      ↓
-SensorData受信
-      ↓
-CloudflareClientで送信
-      ↓
-結果確認
-      ↓
-必要ならリトライ
-      ↓
-次のSensorData
-```
-
----
-
-## 12. CloudflareClient
-
-### 対応ファイル
-
-```text
-include/communication/CloudflareClient.h
-src/communication/CloudflareClient.cpp
-```
-
-### 役割
+**実装：** `src/communication/CloudflareClient.cpp`
 
 Cloudflare WorkerとのHTTPS通信を担当する。
 
-主な処理：
+主な処理は以下とする。
+
+- Worker URLとShared Secretの保持
+- libcurlの初期化
+- SensorDataからJSONへの変換
+- HTTPヘッダの設定
+- HTTPS POST
+- HTTPステータスコードの取得
+- 通信結果とリトライ対象かどうかの判定
+- 通信リソースの解放
+
+Message Queueの受信、リトライ回数管理、リトライ待機、プロセス全体の制御は担当しない。
+
+詳細は `08_06_communication.md` および `08_07_cloudflare_client.md` を参照する。
+
+### 3.6 Communication Process main.cpp
+
+**ファイル：** `src/communication/main.cpp`
+
+Communication Process全体の処理制御を担当する。
+
+主な処理は以下とする。
+
+- シグナル処理の初期化
+- 環境変数の取得
+- SensorDataMessageQueueの初期化
+- CloudflareClientの初期化
+- QueueからのSensorData受信
+- CloudflareClientへの送信指示
+- HTTP通信結果の確認
+- リトライ回数と待機時間の管理
+- エラー処理
+- 終了処理
+
+JSON生成やHTTP通信そのものはCloudflareClientに任せる。
+
+---
+
+## 4. クラス・プロセス間の処理分担
+
+### 4.1 Sensor Process
 
 ```text
-SensorData受信
-      ↓
-JSON生成
-      ↓
-HTTPヘッダー設定
-      ↓
-HTTPS POST
-      ↓
-HTTPレスポンス取得
-      ↓
-通信結果返却
+src/sensor/main.cpp
+       │
+       ├── Dht11Sensor
+       │      └── DHT11読み取り
+       │
+       ├── SensorData生成
+       │      ├── temperature
+       │      ├── humidity
+       │      ├── timestamp
+       │      └── data_id
+       │
+       └── SensorDataMessageQueue
+              └── Queue送信
 ```
 
----
+Sensor Processはセンサデータを取得し、SensorDataを生成してQueueへ送信する。
 
-## 13. CloudflareClientが担当しない処理
-
-CloudflareClientは以下を担当しない。
-
-* Message Queue受信
-* DHT11読み取り
-* `data_id`生成
-* 5秒周期制御
-* リトライ回数管理
-* systemd制御
-
-リトライの判断はCommunication Process側で行う。
-
----
-
-## 14. Communication Process main.cppとCloudflareClient.cppの分担
-
-| 処理           | 実装場所                     |
-| ------------ | ------------------------ |
-| Queue受信      | `communication/main.cpp` |
-| SensorData取得 | `communication/main.cpp` |
-| HTTPS送信指示    | `communication/main.cpp` |
-| JSON生成       | `CloudflareClient.cpp`   |
-| HTTPヘッダー設定   | `CloudflareClient.cpp`   |
-| HTTPS通信      | `CloudflareClient.cpp`   |
-| HTTPステータス取得  | `CloudflareClient.cpp`   |
-| リトライ判定       | `communication/main.cpp` |
-| リトライ待機       | `communication/main.cpp` |
-| 最大リトライ回数管理   | `communication/main.cpp` |
-
----
-
-## 15. データの受け渡し
-
-SensorDataは以下の順番で渡される。
+### 4.2 Communication Process
 
 ```text
+src/communication/main.cpp
+       │
+       ├── SensorDataMessageQueue
+       │      └── Queue受信
+       │
+       └── CloudflareClient
+              ├── JSON生成
+              ├── HTTPS POST
+              └── 通信結果取得
+
+       main.cpp
+          └── リトライ制御
+```
+
+Communication ProcessはQueueからデータを受信し、Cloudflare Workerへ送信する。
+
+### 4.3 処理の実装場所
+
+| 処理 | 実装場所 |
+|---|---|
+| GPIO初期化・解放 | `Dht11Sensor.cpp` |
+| DHT11読み取り | `Dht11Sensor.cpp` |
+| SensorData生成 | `sensor/main.cpp` |
+| data_id管理 | `sensor/main.cpp` |
+| timestamp取得 | `sensor/main.cpp` |
+| Queue送信・受信 | `SensorDataMessageQueue.cpp` |
+| JSON生成 | `CloudflareClient.cpp` |
+| HTTPS通信 | `CloudflareClient.cpp` |
+| HTTP結果の判定 | `CloudflareClient.cpp` |
+| リトライ回数管理 | `communication/main.cpp` |
+| リトライ待機 | `communication/main.cpp` |
+| プロセス終了制御 | 各 `main.cpp` |
+
+---
+
+## 5. データの受け渡しと変換
+
+### 5.1 データの流れ
+
+```text
+DHT11
+  │
+  ▼
 Dht11Sensor
-      │
-      │ temperature
-      │ humidity
-      ▼
+  │ temperature / humidity
+  ▼
 sensor/main.cpp
-      │
-      │ SensorData
-      ▼
+  │
+  │ SensorData生成
+  ▼
 SensorDataMessageQueue
-      │
-      │ SensorData
-      ▼
+  │
+  ▼
 communication/main.cpp
-      │
-      │ SensorData
-      ▼
+  │
+  ▼
 CloudflareClient
-      │
-      │ JSON
-      ▼
+  │
+  │ JSON変換
+  ▼
 Cloudflare Worker
+  │
+  ▼
+Cloudflare D1
 ```
+
+### 5.2 SensorDataの取り扱い
+
+SensorDataの各項目はSensor Processで設定する。
+
+Communication Process以降では、以下の項目を変更しない。
+
+- `temperature`
+- `humidity`
+- `timestamp`
+- `data_id`
+
+CloudflareClientではSensorDataをJSONに変換するが、元のSensorDataの値は変更しない。
+
+### 5.3 JSONとD1の対応
+
+Cloudflare Workerへ送信するJSONは以下の項目を持つ。
+
+```json
+{
+  "data_id": 1,
+  "temperature": 25.4,
+  "humidity": 60.0,
+  "timestamp": 1750000000
+}
+```
+
+D1では以下のカラムに対応させる。
+
+| JSON | D1 |
+|---|---|
+| `data_id` | `data_id` |
+| `temperature` | `temperature` |
+| `humidity` | `humidity` |
+| `timestamp` | `timestamp` |
+
+D1側の `id` はD1で管理する。
+
+データの一意性は、08_03で確定した複合キー `(data_id, timestamp)` を基準とする。`data_id` 単独のUNIQUE制約にはしない。
+
+### 5.4 data_idとtimestamp
+
+`data_id`と`timestamp`はSensor Processで設定する。
+
+Communication ProcessおよびCloudflareClientでは、新しい値を生成したり、受信した値を書き換えたりしない。
+
+通信リトライ時にも同じSensorDataを使用する。
 
 ---
 
-## 16. SensorDataの変換箇所
+## 6. エラー処理・リトライの実装場所
 
-SensorDataの値は、基本的に以下の場所では変更しない。
+### 6.1 Sensor Process
 
-```text
-Sensor Process
-      ↓
-Message Queue
-      ↓
-Communication Process
-      ↓
-CloudflareClient
-```
+| エラー | 主な処理場所 |
+|---|---|
+| DHT11初期化失敗 | `Dht11Sensor.cpp` / `sensor/main.cpp` |
+| DHT11読み取り失敗 | `Dht11Sensor.cpp` / `sensor/main.cpp` |
+| Queue初期化失敗 | `sensor/main.cpp` |
+| Queue送信失敗 | `SensorDataMessageQueue.cpp` / `sensor/main.cpp` |
+| シグナルによる終了 | `sensor/main.cpp` |
 
-CloudflareClientではSensorDataをJSON形式へ変換する。
+DHT11読み取りの再試行はSensor Process側で制御する。
 
-つまり、
+### 6.2 Communication Process
 
-```text
-SensorData
-    ↓
-JSON
-```
+| エラー | 主な処理場所 |
+|---|---|
+| 環境変数の不足 | `communication/main.cpp` |
+| Queue初期化失敗 | `communication/main.cpp` |
+| Queue受信エラー | `SensorDataMessageQueue.cpp` / `communication/main.cpp` |
+| HTTPS通信エラー | `CloudflareClient.cpp` |
+| HTTPステータス判定 | `CloudflareClient.cpp` |
+| 通信リトライ | `communication/main.cpp` |
+| シグナルによる終了 | `communication/main.cpp` |
 
-という形式変換だけを行う。
+HTTP通信のリトライ回数と待機時間はCommunication Process側で管理する。
 
----
+### 6.3 リトライの基本方針
 
-## 17. data_idの対応
+Communication Processでは、初回送信後にリトライ対象のエラーが発生した場合、最大3回の再試行を行う。
 
-`data_id`はSensor Processで生成する。
+待機時間は以下とする。
 
-```text
-sensor/main.cpp
-      ↓
-data_id生成
-      ↓
-SensorData
-      ↓
-Queue
-      ↓
-Communication Process
-      ↓
-CloudflareClient
-      ↓
-JSON
-      ↓
-Worker
-      ↓
-D1
-```
+| 試行 | 待機時間 |
+|---|---:|
+| 初回失敗後 | 1秒 |
+| 2回目失敗後 | 2秒 |
+| 3回目失敗後 | 4秒 |
 
-Communication Processでは`data_id`を変更しない。
+リトライ時は同じSensorDataを使用する。
+
+すべての送信に失敗した場合、そのデータは破棄し、次のデータの処理へ進む。ローカルファイルへの永続保存は行わない。
+
+詳細は `08_08_error_retry.md` を参照する。
 
 ---
 
-## 18. timestampの対応
+## 7. 設定ファイル・ビルド・サービスとの対応
 
-`timestamp`もSensor Processで設定する。
+### 7.1 環境変数
 
-```text
-DHT11読み取り成功
-      ↓
-timestamp取得
-      ↓
-SensorData
-```
+Communication Processでは、以下の環境変数を使用する。
 
-その後は変更せずにCloudflare Workerまで渡す。
+| 環境変数 | 用途 |
+|---|---|
+| `CLOUDFLARE_WORKER_URL` | Cloudflare WorkerのURL |
+| `CLOUDFLARE_SHARED_SECRET` | Worker認証用Shared Secret |
 
----
-
-## 19. リトライ時のソース対応
-
-リトライはCommunication Processで行う。
-
-```text
-communication/main.cpp
-```
-
-基本構造：
-
-```text
-SensorData受信
-      ↓
-初回送信
-      ↓
-結果確認
-      ↓
-失敗？
-  ┌───┴───┐
- NO       YES
-  ↓        ↓
-次のデータ  リトライ判定
-             ↓
-          再送
-```
-
-リトライ対象の場合は同じSensorDataを使用する。
-
----
-
-## 20. エラー処理の対応
-
-| エラー         | 主な処理場所                                |
-| ----------- | ------------------------------------- |
-| DHT11読み取り失敗 | `sensor/main.cpp`                     |
-| DHT11初期化失敗  | `sensor/main.cpp` / `Dht11Sensor.cpp` |
-| Queue初期化失敗  | 各`main.cpp`                           |
-| Queue送信失敗   | `sensor/main.cpp`                     |
-| Queue受信エラー  | `communication/main.cpp`              |
-| HTTP 4xx    | `communication/main.cpp`              |
-| HTTP 5xx    | `communication/main.cpp`              |
-| HTTPS通信エラー  | `CloudflareClient.cpp`                |
-| リトライ制御      | `communication/main.cpp`              |
-| プロセス異常終了    | systemd                               |
-
----
-
-## 21. 設定値の対応
-
-Cloudflare通信に必要な設定は環境変数から取得する。
-
-### Raspberry Pi側
+実際の環境変数ファイルは以下に配置する。
 
 ```text
 /etc/raspberry-pi-edge-iot/communication.env
 ```
 
-主な設定：
+Git管理対象には実際の秘密情報を含めない。
 
-```text
-CLOUDFLARE_SHARED_SECRET
-```
-
-実際の秘密情報はGit管理対象にしない。
-
-GitHubには例として、
+リポジトリにはサンプルとして以下を配置する。
 
 ```text
 config/communication.env.example
 ```
 
-を配置する。
+### 7.2 systemd
 
----
-
-## 22. systemdの対応
-
-### Sensor Process
+Sensor Processのサービス定義：
 
 ```text
-systemd/
-└── sensor-process.service
+systemd/sensor-process.service
 ```
 
 実行ファイル：
@@ -532,11 +466,10 @@ systemd/
 /usr/local/bin/sensor-process
 ```
 
-### Communication Process
+Communication Processのサービス定義：
 
 ```text
-systemd/
-└── communication-process.service
+systemd/communication-process.service
 ```
 
 実行ファイル：
@@ -545,233 +478,140 @@ systemd/
 /usr/local/bin/communication-process
 ```
 
----
+両プロセスはsystemdから起動・停止・再起動を管理する。
 
-## 23. CMakeLists.txtとの対応
+プロセス停止順序は、Sensor Processを先に停止し、その後Communication Processを停止する方針とする。実際のsystemd依存関係による停止順序は、サービス定義側で確認・設定する。
 
-プロジェクト全体のビルド設定は以下で管理する。
+### 7.3 CMakeLists.txt
+
+ビルド設定は以下で管理する。
 
 ```text
 CMakeLists.txt
 ```
 
-主な対象：
+使用するC++規格はC++17とする。
+
+実行ファイルとソースファイルの対応は以下とする。
+
+**Sensor Process**
 
 ```text
-src/sensor/main.cpp
-src/sensor/Dht11Sensor.cpp
-src/ipc/SensorDataMessageQueue.cpp
-src/communication/main.cpp
-src/communication/CloudflareClient.cpp
+sensor-process
+├── src/sensor/main.cpp
+├── src/sensor/Dht11Sensor.cpp
+└── src/ipc/SensorDataMessageQueue.cpp
 ```
 
-それぞれ必要なヘッダファイルを参照する。
+リンクするライブラリ：
+
+```text
+lgpio
+rt
+```
+
+**Communication Process**
+
+```text
+communication-process
+├── src/communication/main.cpp
+├── src/communication/CloudflareClient.cpp
+└── src/ipc/SensorDataMessageQueue.cpp
+```
+
+リンクするライブラリ：
+
+```text
+CURL::libcurl
+rt
+```
+
+ビルドには以下のコマンドを使用する。
+
+```bash
+cmake -S . -B build
+cmake --build build
+```
+
+### 7.4 実装時に確認する設計との不一致
+
+現行ソースを確認した結果、以下は承認済みの設計方針と一致していない。
+
+| 項目 | 承認済み設計 | 現行ソースの状態 |
+|---|---|---|
+| Communication ProcessのQueue初期化 | 既存Queueのみオープン | 作成指定が渡されている |
+| Queue未作成時の再試行 | ENOENTの場合に再試行 | 現行実装では未対応 |
+| systemdの停止順序 | Sensor Processを先に停止 | サービス定義に停止順序の依存関係がない |
+
+これらは設計を変更する理由にはしない。実装時に承認済み設計に合わせて修正する対象とする。
 
 ---
 
-## 24. ヘッダとcppの対応
+## 8. プログラム設計書との対応・実装への移行
 
-基本的に、クラスについてはヘッダとcppを対応させる。
+### 8.1 設計書とソースファイルの対応
 
-```text
-Dht11Sensor.h
-      ↕
-Dht11Sensor.cpp
-```
+| プログラム設計書 | 主な対象ソース |
+|---|---|
+| `08_01_system_overview.md` | 全ソースファイル |
+| `08_02_file_structure.md` | プロジェクト全体のファイル構成 |
+| `08_03_data_design.md` | `include/common/SensorData.h`、関連する全処理 |
+| `08_04_sensor.md` | `Dht11Sensor.h/.cpp`、`sensor/main.cpp` |
+| `08_05_ipc.md` | `SensorDataMessageQueue.h/.cpp` |
+| `08_06_communication.md` | `communication/main.cpp`、`CloudflareClient.h/.cpp` |
+| `08_07_cloudflare_client.md` | `CloudflareClient.h/.cpp` |
+| `08_08_error_retry.md` | 各 `main.cpp`、Queueクラス、CloudflareClient |
+| `08_09_process_flow.md` | 各 `main.cpp`、Queueクラス、CloudflareClient |
+| `08_10_source_mapping.md` | 上記すべての対応関係 |
 
-```text
-SensorDataMessageQueue.h
-      ↕
-SensorDataMessageQueue.cpp
-```
+### 8.2 実装時の基本ルール
 
-```text
-CloudflareClient.h
-      ↕
-CloudflareClient.cpp
-```
+実装では以下を基本とする。
 
-クラスの宣言を`.h`、クラスの実装を`.cpp`に分ける。
+1. 各ファイルの責務を守る。
+2. クラスの宣言はヘッダ、処理の実装はcppに記述する。
+3. プロセス全体の処理順序は各main.cppで管理する。
+4. センサ制御、Queue操作、HTTPS通信はそれぞれのクラスに分離する。
+5. SensorDataの値は、Sensor Processで生成した後に変更しない。
+6. 設計にない機能や処理を追加する場合は、先に設計内容を確認する。
+7. 設計と実装に不一致がある場合は、実装を設計に合わせるか、設計変更の承認を得る。
 
----
+### 8.3 実装への移行順序
 
-## 25. main.cppの考え方
-
-`main.cpp`には、処理全体の流れを記述する。
-
-例えばSensor Processでは、
-
-```text
-初期化
- ↓
-センサ読み取り
- ↓
-SensorData生成
- ↓
-Queue送信
- ↓
-待機
- ↓
-繰り返し
-```
-
-という流れが分かるようにする。
-
-細かいハードウェア処理や通信処理は、それぞれのクラスへ分離する。
-
----
-
-## 26. 実装時の基本ルール
-
-実装では以下のルールを基本とする。
-
-### 26.1 設計にない処理を勝手に追加しない
-
-必要な処理が増えた場合は、まずプログラム設計を確認する。
-
-### 26.2 1つのクラスに責務を集中させない
-
-Dht11Sensor、Message Queue、CloudflareClientなど、それぞれの責務を明確にする。
-
-### 26.3 main.cppを複雑にしすぎない
-
-main.cppは全体の処理順序が分かることを優先する。
-
-### 26.4 データを不用意に変更しない
-
-SensorDataの値は、センサ取得時からD1保存まで基本的に維持する。
-
----
-
-## 27. 設計からソースへの対応表
-
-| プログラム設計               | ソース                                        |
-| --------------------- | ------------------------------------------ |
-| SensorData            | `include/common/SensorData.h`              |
-| Message Queue         | `include/ipc/SensorDataMessageQueue.h`     |
-| Message Queue実装       | `src/ipc/SensorDataMessageQueue.cpp`       |
-| DHT11                 | `include/sensor/Dht11Sensor.h`             |
-| DHT11実装               | `src/sensor/Dht11Sensor.cpp`               |
-| Sensor Process        | `src/sensor/main.cpp`                      |
-| Cloudflare Client     | `include/communication/CloudflareClient.h` |
-| Cloudflare Client実装   | `src/communication/CloudflareClient.cpp`   |
-| Communication Process | `src/communication/main.cpp`               |
-
----
-
-## 28. プログラム設計書との対応
-
-本書まで含めると、プログラム設計は以下のように整理される。
+実装は依存関係を考慮し、以下の順序を基本とする。
 
 ```text
-08_01_system_overview.md
-        ↓
-システム全体
-
-08_02_file_structure.md
-        ↓
-ファイル構成
-
-08_03_data_design.md
-        ↓
-データ構造
-
-08_04_sensor.md
-        ↓
-センサ処理
-
-08_05_ipc.md
-        ↓
-プロセス間通信
-
-08_06_communication.md
-        ↓
-通信処理
-
-08_07_cloudflare_client.md
-        ↓
-HTTPS通信
-
-08_08_error_retry.md
-        ↓
-エラー・リトライ
-
-08_09_process_flow.md
-        ↓
-処理フロー
-
-08_10_source_mapping.md
-        ↓
-実際のソースへの対応
+1. SensorData.h
+       ↓
+2. SensorDataMessageQueue.h / .cpp
+       ↓
+3. Dht11Sensor.h / .cpp
+       ↓
+4. CloudflareClient.h / .cpp
+       ↓
+5. sensor/main.cpp
+       ↓
+6. communication/main.cpp
+       ↓
+7. CMakeLists.txt
+       ↓
+8. ビルド・動作確認
 ```
 
----
+各段階でコンパイルや単体確認を行い、問題を切り分けながら進める。
 
-## 29. 実装への移行
+### 8.4 実装開始前の確認事項
 
-プログラム設計完了後は、以下の順番で実装する。
+- [ ] 08_01～08_09のプログラム設計が確定している
+- [ ] SensorDataの構造と各項目の意味が確定している
+- [ ] Message Queueの作成・オープン・送受信仕様が確定している
+- [ ] DHT11の読み取り処理が定義されている
+- [ ] Cloudflare通信の仕様が定義されている
+- [ ] エラー処理とリトライ仕様が定義されている
+- [ ] 各ソースファイルの責務が明確になっている
+- [ ] CMakeのビルド対象とリンクライブラリが定義されている
+- [ ] systemdの起動・停止方針が確認されている
+- [ ] 現行ソースと承認済み設計の不一致が修正対象として整理されている
 
-```text
-プログラム設計
-      ↓
-SensorData
-      ↓
-Message Queue
-      ↓
-Dht11Sensor
-      ↓
-CloudflareClient
-      ↓
-Sensor Process
-      ↓
-Communication Process
-      ↓
-CMake
-      ↓
-ビルド
-      ↓
-動作確認
-```
+以上を確認した上で、C++実装へ移行する。
 
-各段階でコンパイル・確認を行いながら進める。
-
----
-
-## 30. 実装前の確認事項
-
-実装を開始する前に、以下を確認する。
-
-* [ ] SensorDataの定義が確定している
-* [ ] Message Queueの仕様が確定している
-* [ ] DHT11の仕様が確定している
-* [ ] Cloudflare通信の仕様が確定している
-* [ ] エラー処理が定義されている
-* [ ] リトライ仕様が定義されている
-* [ ] プロセスフローが定義されている
-* [ ] ソースファイルの対応が定義されている
-
-これらを確認した上で実装へ進む。
-
----
-
-## 31. まとめ
-
-本書では、プログラム設計と実際のソースファイルを対応付けた。
-
-重要な対応関係は以下である。
-
-```text
-SensorData
-    ↓
-Sensor Process
-    ↓
-Message Queue
-    ↓
-Communication Process
-    ↓
-CloudflareClient
-```
-
-それぞれの処理を適切なファイル・クラスへ分離することで、設計と実装の対応を明確にする。
-
-これで、詳細なプログラム設計からC++実装へ移行できる状態とする。

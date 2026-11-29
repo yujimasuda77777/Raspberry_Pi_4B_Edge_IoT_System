@@ -1,27 +1,26 @@
+
+
 # 08_04 センサ処理設計
 
-## 1. 目的
+## 1. 目的・対象範囲
 
-本書では、Raspberry Pi 4B上で動作するSensor Processのプログラム設計を定義する。
+本書では、Raspberry Pi 4B上で動作するSensor Processの設計を定義する。
 
-対象は以下の2つである。
+対象は以下とする。
 
-* `Dht11Sensor`
-* `Sensor Process`
+- `Dht11Sensor`
+- Sensor Processの`main.cpp`
 
-DHT11から温度・湿度を取得し、`SensorData`を生成してMessage Queueへ送信するまでの処理を定義する。
+DHT11から温度・湿度を取得し、`SensorData`を生成してMessage Queueへ送信するまでの処理を対象とする。
 
----
+## 2. 対象ファイルとクラス構成
 
-## 2. 対象ファイル
-
-センサ処理に関係するファイルは以下のとおりとする。
+### 2.1 対象ファイル
 
 ```text
 include/
 ├── common/
 │   └── SensorData.h
-│
 └── sensor/
     └── Dht11Sensor.h
 
@@ -31,313 +30,273 @@ src/
     └── Dht11Sensor.cpp
 ```
 
----
+### 2.2 処理の役割分担
 
-## 3. センサ処理の役割分担
+| 対象 | 役割 |
+|---|---|
+| `Dht11Sensor` | GPIOを使用したDHT11の初期化・読み取り・終了処理 |
+| `main.cpp` | センサ取得周期、リトライ、SensorData生成、Queue送信、終了制御 |
+| `SensorData` | 温度・湿度・取得時刻・識別番号の保持 |
+| `SensorDataMessageQueue` | POSIX Message Queueへのデータ送信 |
 
-センサ処理では、DHT11を直接扱う部分と、プロセス全体を制御する部分を分離する。
+Sensor ProcessからHTTP通信やCloudflareへの通信は行わない。
 
-### Dht11Sensor
+## 3. Dht11Sensorの設計
 
-DHT11そのものを扱う。
+### 3.1 クラスの責務
 
-主な責務：
+`Dht11Sensor`は、DHT11のGPIO操作とデータ読み取りを担当する。
 
-* GPIOの初期化
-* DHT11からのデータ取得
-* 温度の取得
-* 湿度の取得
-* センサ読み取り結果の返却
-* センサ終了処理
+Sensor Processは、GPIOの操作やDHT11の通信手順を直接扱わず、`initialize()`と`read()`を使用する。
 
-### Sensor Process
+### 3.2 メンバ変数
 
-センサ処理全体を制御する。
+| メンバ | 型 | 用途 |
+|---|---|---|
+| `m_gpioPin` | `unsigned int` | BCM GPIO番号 |
+| `m_gpioHandle` | `int` | lgpioのGPIOチップハンドル |
+| `m_gpioClaimed` | `bool` | GPIO確保状態 |
 
-主な責務：
+初期値は以下とする。
 
-* Dht11Sensorの初期化
-* SensorDataの生成
-* `data_id`の生成
-* `timestamp`の取得
-* Message Queueの初期化
-* SensorDataの送信
-* 一定周期での繰り返し
-* センサ読み取り失敗時の処理
+- `m_gpioPin`：コンストラクタ引数
+- `m_gpioHandle`：`-1`
+- `m_gpioClaimed`：`false`
 
----
+### 3.3 コンストラクタ・デストラクタ
 
-## 4. Dht11Sensorの責務
-
-`Dht11Sensor`は、DHT11からデータを取得するためのクラスである。
-
-Sensor Processからは、DHT11の細かな通信方法を意識せずに使用できる構成とする。
-
-イメージは以下のとおり。
-
-```text
-Sensor Process
-      │
-      │ 温度・湿度を取得
-      ▼
-Dht11Sensor
-      │
-      │ GPIOを使用
-      ▼
-    DHT11
+```cpp
+explicit Dht11Sensor(unsigned int gpioPin);
+~Dht11Sensor();
 ```
 
-Sensor Processは、
+**コンストラクタ**
 
-「DHT11の通信処理をどう実装しているか」
+- 使用するBCM GPIO番号を受け取る。
+- GPIOチップハンドルを未取得状態にする。
+- GPIOを未確保状態にする。
 
-を意識しない。
+**デストラクタ**
 
----
+- GPIOを確保している場合は解放する。
+- GPIOチップハンドルが有効な場合は閉じる。
 
-## 5. Dht11Sensorの初期化
+### 3.4 public関数
 
-Sensor Processの起動時に、Dht11Sensorを初期化する。
+| 関数 | 戻り値 | 処理 |
+|---|---|---|
+| `bool initialize()` | `true` / `false` | GPIOチップを開き、初期化する |
+| `bool read(float& temperature, float& humidity)` | `true` / `false` | 温度・湿度を取得する |
 
-初期化では、主に以下を行う。
+`read()`は読み取りとデータ検証に成功した場合だけ`true`を返す。失敗時は`false`を返す。
 
-1. GPIO番号を設定する
-2. GPIOを使用可能な状態にする
-3. DHT11の読み取りに必要な状態を準備する
+### 3.5 private関数
 
-使用するGPIOは以下とする。
+| 関数 | 戻り値 | 処理 |
+|---|---|---|
+| `bool configureOutput(int initialValue)` | `true` / `false` | GPIOを出力として確保する |
+| `bool configureInput()` | `true` / `false` | GPIOを入力として確保する |
+| `void releaseGpio()` | なし | 確保中のGPIOを解放する |
+| `bool readRawData(std::uint8_t data[5])` | `true` / `false` | DHT11から40bitを取得する |
+| `bool checkChecksum(const std::uint8_t data[5]) const` | `true` / `false` | チェックサムを検証する |
+
+### 3.6 使用ライブラリ・API
+
+| ライブラリ/API | 用途 |
+|---|---|
+| `lgpio.h` | GPIOチップのオープン、GPIO確保・読み取り・解放 |
+| `std::chrono` | 待機時間の指定 |
+| `std::thread` | `sleep_for()`による待機 |
+| `clock_gettime()` | GPIO状態変化の計測時刻取得 |
+| `CLOCK_MONOTONIC` | 経過時間計測用の単調増加時計 |
+| `std::vector` | GPIO状態変化とパルス幅の保持 |
+
+GPIOチップは`lgGpiochipOpen(0)`で開く。使用するGPIO番号はBCM GPIO14とする。
+
+## 4. DHT11の読み取り処理
+
+### 4.1 初期化
+
+`initialize()`では以下の順序で処理する。
+
+1. `lgGpiochipOpen(0)`でGPIOチップ0を開く。
+2. GPIO14を出力として確保し、HIGHを出力する。
+3. 100ミリ秒待機する。
+4. GPIOを解放する。
+5. 初期化成功を返す。
+
+GPIOチップのオープンまたはGPIO確保に失敗した場合は`false`を返す。
+
+### 4.2 データ読み取り
+
+`readRawData()`では以下の順序で処理する。
+
+1. 出力引数の5バイトを0で初期化する。
+2. GPIO14を出力LOWに設定する。
+3. LOWを18ミリ秒保持する。
+4. GPIOを解放する。
+5. GPIO14を入力として確保する。
+6. GPIOの状態変化を最大250ミリ秒監視する。
+7. 状態変化の時刻を`CLOCK_MONOTONIC`で記録する。
+8. HIGHパルスの幅を計算する。
+9. 40個以上のHIGHパルスから末尾40個を使用して5バイトに変換する。
+10. 正常に取得できた場合は`true`を返す。
+
+状態変化の記録数が不足した場合、GPIO読み取りに失敗した場合、またはHIGHパルスが40個未満の場合は`false`を返す。
+
+### 4.3 ビット判定
+
+HIGHパルス幅によってビット値を判定する。
+
+| HIGHパルス幅 | 判定 |
+|---|---|
+| 40マイクロ秒以下 | `0` |
+| 40マイクロ秒超過 | `1` |
+
+40bitを上位ビットから順に5バイトへ格納する。
+
+### 4.4 チェックサム
+
+取得した5バイトのうち、先頭4バイトを加算し、下位8bitをチェックサム値とする。
 
 ```text
-BCM GPIO14
+checksum = (data[0] + data[1] + data[2] + data[3]) & 0xFF
 ```
 
-初期化に失敗した場合、Sensor Processはセンサ読み取りを開始しない。
+計算値と`data[4]`が一致しない場合は読み取り失敗とする。
 
----
+### 4.5 温度・湿度の変換
 
-## 6. Dht11Sensorのデータ取得
+DHT11の受信データを以下の形式として扱う。
 
-Dht11Sensorは、DHT11から以下の2つの値を取得する。
+| 配列 | 内容 |
+|---|---|
+| `data[0]` | 湿度整数部 |
+| `data[1]` | 湿度小数部 |
+| `data[2]` | 温度整数部 |
+| `data[3]` | 温度小数部 |
+| `data[4]` | チェックサム |
+
+変換式は以下とする。
 
 ```text
-温度
-湿度
+humidity = data[0] + data[1] / 10.0
+temperature = data[2] + data[3] / 10.0
 ```
 
-単位は以下とする。
+変換後に以下の範囲を確認する。
 
-| データ         | 単位  |
-| ----------- | --- |
-| temperature | ℃   |
-| humidity    | %RH |
+| 項目 | 許容範囲 |
+|---|---|
+| temperature | -40.0～80.0 ℃ |
+| humidity | 0.0～100.0 %RH |
 
-取得した値は、Sensor Processから`SensorData`へ格納する。
+範囲外の場合は読み取り失敗とする。
 
----
+## 5. Sensor Processの設計
 
-## 7. SensorDataの生成
+### 5.1 定数
 
-センサから取得した温度・湿度を使用して、Sensor Processが`SensorData`を生成する。
+`main.cpp`では以下の定数を使用する。
 
-`SensorData`は以下の情報を持つ。
+| 定数 | 値 | 用途 |
+|---|---:|---|
+| `DHT11_GPIO` | `14` | BCM GPIO番号 |
+| `SENSOR_INTERVAL_SECONDS` | `5` | 取得処理終了後の待機時間 |
+| `SENSOR_READ_RETRY_COUNT` | `3` | センサ読み取りの最大試行回数 |
+| Queue名 | `/raspberry_pi_edge_iot_sensor_data` | 送信先Message Queue |
 
-```text
-temperature
-humidity
-timestamp
-data_id
-```
+### 5.2 main.cpp内の関数
 
-データの生成順序は以下とする。
+| 関数 | 戻り値 | 処理 |
+|---|---|---|
+| `signalHandler(int signalNumber)` | `void` | SIGINT／SIGTERMによる終了要求を設定 |
+| `getCurrentUnixTime()` | `std::int64_t` | 現在のUnix時刻を秒単位で取得 |
+| `readSensorData(Dht11Sensor& sensor, double& temperature, double& humidity)` | `bool` | 最大3回のセンサ読み取りを実行 |
 
-```text
-DHT11
-  ↓
-温度・湿度取得
-  ↓
-SensorData生成
-  ↓
-data_id設定
-  ↓
-timestamp設定
-  ↓
-完成したSensorData
-```
+これらは`main.cpp`内で使用する関数とする。
 
----
+### 5.3 シグナル処理
 
-## 8. data_idの生成
+Sensor Processは起動時に以下のシグナルハンドラーを登録する。
 
-`data_id`はSensor Processが生成する。
+- `SIGINT`
+- `SIGTERM`
 
-基本的には、センサデータを生成するたびに値を増加させる。
+受信時は終了要求フラグ`g_shutdownRequested`を`1`にする。
 
-例：
+シグナルハンドラー内では、GPIOやMessage Queueの解放などの終了処理を行わない。終了処理はメインループを抜けた後に実施する。
 
-```text
-1
-2
-3
-4
-5
-...
-```
+### 5.4 起動処理
 
-`data_id`は、同じセンサデータを識別するために使用する。
+Sensor Processの起動時は以下の順序で処理する。
 
-特にCommunication Processで再送が発生した場合、同じ`data_id`を使用する。
+1. SIGINT／SIGTERMのハンドラーを登録する。
+2. `Dht11Sensor`オブジェクトを生成する。
+3. `Dht11Sensor::initialize()`を実行する。
+4. `SensorDataMessageQueue`オブジェクトを生成する。
+5. Queueを作成またはオープンする。
+6. `data_id`を初期値`1`に設定する。
+7. センサ取得ループを開始する。
 
-そのため、再送時に新しい`data_id`を生成してはいけない。
+DHT11の初期化またはMessage Queueの初期化に失敗した場合は、エラーログを出力して異常終了する。
 
-```text
-1回目
-data_id = 10
-       ↓
-HTTP送信失敗
-       ↓
-再送
-data_id = 10
-```
+### 5.5 センサ読み取り
 
-この仕組みにより、同一データを識別できる。
+`readSensorData()`は`Dht11Sensor::read()`を最大3回実行する。
 
----
+読み取りに失敗した場合は試行回数をログ出力する。次の試行がある場合は500ミリ秒待機して再試行する。
 
-## 9. timestampの設定
+3回すべて失敗した場合は`false`を返す。
 
-`timestamp`は、センサデータを取得した時点でSensor Processが設定する。
+読み取りに成功した場合は、取得した`float`型の温度・湿度を`double`型へ変換して呼び出し元に返す。
 
-単位はUTC Unix秒とする。
+## 6. SensorData生成とMessage Queue送信
 
-```text
-timestamp = センサ取得時刻
-```
+### 6.1 SensorData生成
 
-その後、Message QueueやHTTP通信を行っても、基本的にこの値は変更しない。
+センサ読み取りに成功した場合、`SensorData`を生成する。
 
-つまり、
+設定項目は以下のとおり。
 
-```text
-DHT11取得
-  ↓
-timestamp設定
-  ↓
-Message Queue
-  ↓
-HTTP POST
-  ↓
-Cloudflare Worker
-  ↓
-D1
-```
+| メンバ | 設定値 |
+|---|---|
+| `temperature` | DHT11から取得した温度 |
+| `humidity` | DHT11から取得した湿度 |
+| `timestamp` | `std::time(nullptr)`で取得したUTC Unix秒 |
+| `data_id` | Sensor Processが管理する識別番号 |
 
-という流れで、同じ`timestamp`を引き継ぐ。
+`timestamp`はセンサ読み取り成功後、SensorData生成時に設定する。
 
----
+### 6.2 data_idの採番
 
-## 10. センサ取得周期
+`data_id`はSensor Processが管理する。
 
-Sensor Processは、5秒周期でDHT11からデータを取得する。
+- 初期値は`1`とする。
+- SensorDataを生成する際に現在の値を設定する。
+- 設定後、次回用に値を1増加させる。
+- Message Queue送信やHTTP再送の際に新しい値を生成しない。
 
-基本的な処理は以下のとおり。
+Message Queue送信に失敗した場合も、生成済みの`data_id`は消費したものとして扱う。
+
+`data_id`の最大値は、08_03で定めたJSON数値の安全な整数範囲に従う。上限到達時の処理と、プロセス再起動後の採番方法は未確定事項とする。
+
+### 6.3 Message Queue送信
+
+SensorDataの生成後、`SensorDataMessageQueue::send()`でQueueへ送信する。
+
+送信に成功した場合は次の取得周期へ進む。
+
+送信に失敗した場合はエラーログを出力し、Sensor Process自体は停止せず次の取得周期へ進む。
+
+Queue送信時に無期限の待機は行わない。
+
+### 6.4 センサ取得周期
+
+センサ読み取り・データ生成・Queue送信の処理終了後、5秒間待機する。
 
 ```text
-起動
- ↓
-DHT11初期化
- ↓
-Message Queue初期化
- ↓
 センサ読み取り
- ↓
-SensorData生成
- ↓
-Message Queueへ送信
- ↓
-5秒待機
- ↓
-センサ読み取り
- ↓
-...
-```
-
----
-
-## 11. センサ読み取り成功時
-
-DHT11の読み取りに成功した場合、取得した温度・湿度をSensorDataへ格納する。
-
-その後、
-
-```text
-data_id
-timestamp
-temperature
-humidity
-```
-
-が設定されたSensorDataをMessage Queueへ送信する。
-
----
-
-## 12. センサ読み取り失敗時
-
-DHT11の読み取りに失敗した場合、その周期のデータは送信しない。
-
-処理は以下とする。
-
-```text
-DHT11読み取り
-      │
-      ├─ 成功 → SensorData生成 → Queue送信
-      │
-      └─ 失敗 → ログ出力 → 次の周期へ
-```
-
-Sensor Process自体は終了しない。
-
-次の5秒周期で、再度DHT11の読み取りを行う。
-
----
-
-## 13. Message Queue送信失敗時
-
-SensorDataをMessage Queueへ送信できなかった場合は、エラーをログへ出力する。
-
-Sensor Processは停止せず、次の周期の処理を継続する。
-
-基本的な考え方は以下とする。
-
-```text
-SensorData生成
-      ↓
-Queue送信
-      │
-      ├─ 成功 → 次の周期
-      │
-      └─ 失敗 → ログ出力 → 次の周期
-```
-
-Sensor Processでは、Queue送信のために無期限に待ち続ける処理は行わない。
-
----
-
-## 14. Sensor Processのメイン処理
-
-Sensor Processの`main.cpp`では、センサ処理全体を制御する。
-
-大まかな処理順序は以下とする。
-
-```text
-Sensor Process起動
-      ↓
-Dht11Sensor初期化
-      ↓
-Message Queue初期化
-      ↓
-5秒周期処理
-      ↓
-DHT11読み取り
       ↓
 SensorData生成
       ↓
@@ -345,242 +304,64 @@ Message Queue送信
       ↓
 5秒待機
       ↓
-繰り返し
+次のセンサ読み取り
 ```
 
----
+したがって、読み取り開始時刻の間隔は厳密な5秒ではなく、前回処理に要した時間を加えた間隔となる。
 
-## 15. main.cppとDht11Sensor.cppの役割
+待機は1秒単位で行い、各待機前に終了要求を確認する。終了要求が設定されていれば待機を打ち切る。
 
-### main.cpp
+## 7. エラー処理・終了処理
 
-Sensor Process全体を制御する。
+### 7.1 センサ読み取り失敗
 
-担当する処理：
+3回の読み取りがすべて失敗した場合は、その周期のSensorDataを生成しない。
 
-* プログラム起動
-* Dht11Sensor生成
-* Message Queue生成
-* センサ読み取りの呼び出し
-* SensorData生成
-* `data_id`設定
-* `timestamp`設定
-* Queue送信
-* 周期処理
+エラーログを出力し、次の取得周期へ進む。Sensor Processは終了しない。
 
-### Dht11Sensor.cpp
+### 7.2 Message Queue送信失敗
 
-DHT11を直接扱う処理を実装する。
+Queue送信に失敗した場合は、エラーログを出力する。
 
-担当する処理：
+失敗したSensorDataは再送せず、次の取得周期へ進む。Queueが満杯の場合も同様とする。
 
-* GPIO処理
-* DHT11通信処理
-* 温度取得
-* 湿度取得
-* センサ終了処理
+### 7.3 正常終了
 
----
+SIGINTまたはSIGTERMを受信した場合、メインループを終了する。
 
-## 16. Sensor Processから見たDht11Sensor
+終了時は以下の処理を行う。
 
-Sensor Processは、Dht11Sensorの内部処理を直接扱わない。
+1. Message Queueのハンドルを`close()`で閉じる。
+2. `Dht11Sensor`のデストラクタでGPIOを解放する。
+3. GPIOチップハンドルを閉じる。
+4. プロセスを終了する。
 
-イメージとしては以下とする。
+GPIOの解放とGPIOチップハンドルのクローズは、`Dht11Sensor`のデストラクタで実施する。
 
-```text
-Sensor Process
+### 7.4 異常終了
 
-「温度と湿度をください」
-        │
-        ▼
-   Dht11Sensor
-        │
-        ▼
-      DHT11
-        │
-        ▼
-   温度・湿度
-        │
-        ▼
-Sensor Process
-```
+DHT11初期化またはMessage Queue初期化に失敗した場合は、エラーログを出力して終了コード`1`で終了する。
 
-これにより、Sensor Processの処理を単純にする。
+C++オブジェクトのデストラクタによって、生成済みオブジェクトのリソースを解放する。
 
----
-
-## 17. センサ処理で扱うデータ
-
-センサ処理では、以下のデータを扱う。
-
-| 項目          | 内容                      |
-| ----------- | ----------------------- |
-| temperature | DHT11から取得した温度           |
-| humidity    | DHT11から取得した湿度           |
-| timestamp   | センサ取得時のUTC Unix秒        |
-| data_id     | Sensor Processが生成する識別番号 |
-
-この4項目を1つの`SensorData`として扱う。
-
----
-
-## 18. センサ処理の責務範囲
-
-Sensor Processは以下を担当する。
-
-```text
-DHT11
- ↓
-センサ値取得
- ↓
-SensorData生成
- ↓
-data_id設定
- ↓
-timestamp設定
- ↓
-Message Queue送信
-```
-
-一方、以下はSensor Processの責務ではない。
-
-* HTTP通信
-* HTTPS通信
-* Cloudflare Workerとの通信
-* D1への保存
-* JSON通信データの作成
-* HTTPリトライ
-* Cloudflareの認証処理
-
-これらはCommunication Process側で担当する。
-
----
-
-## 19. センサ処理の終了
-
-Sensor Processを終了する場合は、使用していたリソースを適切に解放する。
-
-主な対象は以下とする。
-
-```text
-Dht11Sensor
-Message Queue
-GPIO関連リソース
-```
-
-正常終了時には、必要な終了処理を行ってからプロセスを終了する。
-
----
-
-## 20. 設計上のポイント
-
-センサ処理では、以下を基本方針とする。
-
-### 20.1 センサ処理を単純にする
-
-Sensor Processは、
-
-```text
-読む
-↓
-SensorDataを作る
-↓
-送る
-```
-
-ことに集中する。
-
-### 20.2 通信処理を持たせない
-
-Sensor Processから直接Cloudflareへ通信しない。
-
-通信処理はCommunication Processに分離する。
-
-### 20.3 センサ異常でプロセス全体を停止しない
-
-1回の読み取り失敗でSensor Processを終了させない。
-
-次の周期で再度読み取りを行う。
-
-### 20.4 SensorDataを完成させてから送る
-
-Message Queueへ送信する時点で、
-
-```text
-temperature
-humidity
-timestamp
-data_id
-```
-
-がすべて設定済みであることを基本とする。
-
----
-
-## 21. 上位設計との対応
+## 8. 上位設計・後続設計との対応
 
 本書は以下の設計を具体化する。
 
-* `03_software_architecture.md`
+- `03_software_architecture.md`
+  - Sensor Process
+  - DHT11
+  - プロセス分離
+- `04_data_ipc_communication.md`
+  - SensorData
+  - Message Queue
+- `05_operation_recovery.md`
+  - センサ読み取り失敗時の継続動作
+- `08_03_data_design.md`
+  - SensorDataのデータ型
+  - `data_id`と`timestamp`の生成・変更禁止ルール
+- `08_05_ipc.md`
+  - SensorDataのQueue送信
+- `08_08_error_retry.md`
+  - エラー・リトライの共通方針
 
-  * Sensor Process
-  * DHT11
-  * プロセス分離
-
-* `04_data_ipc_communication.md`
-
-  * SensorData
-  * Message Queue
-
-* `05_operation_recovery.md`
-
-  * センサ読み取り失敗時の継続動作
-
----
-
-## 22. 次の設計書との関係
-
-次の`08_05_ipc.md`では、ここで生成したSensorDataを、Sensor ProcessからCommunication Processへ渡す方法を定義する。
-
-```text
-08_04_sensor
-      │
-      │ SensorData
-      ▼
-08_05_ipc
-      │
-      ▼
-Communication Process
-```
-
----
-
-## 23. まとめ
-
-Sensor Processでは、DHT11から5秒周期で温度・湿度を取得する。
-
-取得したデータに、
-
-* `data_id`
-* `timestamp`
-
-を付加して`SensorData`を完成させる。
-
-完成したSensorDataをMessage Queueへ送信し、Communication Processへ渡す。
-
-Sensor Processはセンサ取得とデータ生成に集中し、HTTPやCloudflareなどの通信処理は担当しない。
-
-基本的な役割は以下のとおりである。
-
-```text
-DHT11
- ↓
-Dht11Sensor
- ↓
-Sensor Process
- ↓
-SensorData
- ↓
-Message Queue
-```

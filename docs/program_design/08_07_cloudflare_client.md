@@ -1,30 +1,28 @@
 # 08_07 CloudflareClient設計
 
-## 1. 目的
+## 1. 目的・対象範囲
 
-本書では、Cloudflare WorkerとのHTTPS通信を担当する`CloudflareClient`のプログラム設計を定義する。
+本書では、Cloudflare WorkerとのHTTPS通信を担当する`CloudflareClient`クラスの設計を定義する。
 
-`CloudflareClient`は、Communication Processから受け取った`SensorData`をJSONへ変換し、Cloudflare WorkerへHTTPS POSTする。
+CloudflareClientは、Communication Processから受け取った`SensorData`をJSON形式に変換し、Cloudflare WorkerへHTTPS POSTする。
 
-基本的な位置づけは以下とする。
+本書では、以下を対象とする。
 
-```text id="7j7xqj"
-Communication Process
-        ↓
-CloudflareClient
-        ↓
-HTTP / HTTPS
-        ↓
-Cloudflare Worker
-```
+- CloudflareClientのクラス構成
+- メンバー変数と関数の定義
+- libcurlの初期化と終了処理
+- SensorDataのJSON変換
+- HTTPリクエストの生成と送信
+- HTTPステータスと通信エラーの判定
+- libcurl関連リソースの解放
 
----
+リトライ回数と待機時間の管理はCommunication Processの責務とし、本書では扱わない。
 
-## 2. 対象ファイル
+## 2. 対象ファイルとクラス構成
 
-対象ファイルは以下とする。
+### 2.1 対象ファイル
 
-```text id="5e7t1r"
+```text
 include/
 └── communication/
     └── CloudflareClient.h
@@ -34,98 +32,232 @@ src/
     └── CloudflareClient.cpp
 ```
 
----
+### 2.2 クラスの役割
 
-## 3. CloudflareClientの役割
+CloudflareClientは、libcurlを使用したHTTPS通信を隠蔽する。
 
-CloudflareClientは、Cloudflare Workerとの通信処理を担当する。
+| 処理 | 担当 |
+|---|---|
+| SensorDataの受け渡し | Communication Process |
+| JSON生成 | CloudflareClient |
+| HTTPヘッダー生成 | CloudflareClient |
+| HTTPS通信 | CloudflareClient |
+| HTTPステータス取得 | CloudflareClient |
+| Retry要否の判定結果保持 | CloudflareClient |
+| Retry回数・待機時間の管理 | Communication Process |
+| Message Queueの操作 | SensorDataMessageQueue |
 
-主な責務は以下とする。
+Communication Processは、libcurlのAPIを直接使用しない。
 
-* Cloudflare WorkerのURL管理
-* 共有シークレットの設定
-* SensorDataのJSON化
-* HTTPヘッダー設定
-* HTTPS POST
-* HTTPタイムアウト設定
-* HTTPステータス取得
-* 通信エラーの取得
-* 通信結果の返却
+### 2.3 使用ライブラリ
 
----
+| ライブラリ | 用途 |
+|---|---|
+| libcurl | HTTPS通信 |
+| `<string>` | URL、Shared Secret、レスポンスの保持 |
+| `<sstream>` | JSON文字列の生成 |
+| `<iomanip>` | 小数点以下の桁数指定 |
+| `<iostream>` | 通信関連ログの出力 |
 
-## 4. CloudflareClientが担当しない処理
+## 3. CloudflareClientのクラス設計
 
-CloudflareClientは以下を担当しない。
+### 3.1 メンバー変数
 
-* DHT11の読み取り
-* SensorDataの生成
-* `data_id`の生成
-* Message Queueの操作
-* センサ取得周期の管理
-* リトライ回数の管理
-* リトライ待ち時間の管理
-* systemdによるプロセス管理
-* D1への直接アクセス
+`CloudflareClient.h`に以下のメンバー変数を定義する。
 
-これらは別のコンポーネントが担当する。
+| メンバー変数 | 型 | 用途 |
+|---|---|---|
+| `m_workerUrl` | `std::string` | Cloudflare WorkerのURL |
+| `m_sharedSecret` | `std::string` | 認証用Shared Secret |
+| `m_initialized` | `bool` | libcurl初期化済みかを管理 |
+| `m_lastHttpStatusCode` | `long` | 最後に取得したHTTPステータスコード |
+| `m_retryableError` | `bool` | 最後の送信結果がRetry対象かを管理 |
 
----
+初期値は以下とする。
 
-## 5. Communication Processとの関係
-
-Communication Processは、CloudflareClientを使用して通信を行う。
-
-```text id="j4z4gq"
-Communication Process
-        │
-        │ SensorData
-        ▼
-CloudflareClient
-        │
-        │ HTTPS POST
-        ▼
-Cloudflare Worker
+```cpp
+m_initialized = false;
+m_lastHttpStatusCode = 0;
+m_retryableError = false;
 ```
 
-Communication Processは、
+### 3.2 コンストラクタ
 
-「HTTPSをどのように実行するか」
-
-を直接意識しない。
-
----
-
-## 6. CloudflareClientの入力
-
-CloudflareClientが送信対象として受け取るデータは`SensorData`とする。
-
-```text id="1f8xj4"
-SensorData
-├── temperature
-├── humidity
-├── timestamp
-└── data_id
+```cpp
+CloudflareClient(
+    const std::string& workerUrl,
+    const std::string& sharedSecret);
 ```
 
-CloudflareClientは、このデータをCloudflare Workerが受け取れるJSON形式へ変換する。
+**処理内容**
 
----
+1. Worker URLを`m_workerUrl`へ格納する。
+2. Shared Secretを`m_sharedSecret`へ格納する。
+3. `m_initialized`を`false`にする。
+4. HTTPステータスコードを`0`にする。
+5. Retry判定結果を`false`にする。
 
-## 7. JSONへの変換
+コンストラクタではlibcurlの初期化を行わない。
 
-SensorDataとJSONの対応は以下とする。
+### 3.3 デストラクタ
 
-| SensorData    | JSON          |
-| ------------- | ------------- |
-| `data_id`     | `data_id`     |
+```cpp
+~CloudflareClient();
+```
+
+**処理内容**
+
+1. `m_initialized`が`true`の場合、`curl_global_cleanup()`を呼び出す。
+2. `m_initialized`を`false`にする。
+
+HTTPリクエスト単位で生成するCURLオブジェクトとHTTPヘッダーリストは、`sendSensorData()`内で解放する。
+
+### 3.4 initialize()
+
+```cpp
+bool initialize();
+```
+
+**戻り値**
+
+| 戻り値 | 意味 |
+|---|---|
+| `true` | 初期化成功 |
+| `false` | 初期化失敗 |
+
+**処理内容**
+
+1. Worker URLが空でないことを確認する。
+2. Shared Secretが空でないことを確認する。
+3. Worker URLがHTTPS形式であることを確認する。
+4. `curl_global_init(CURL_GLOBAL_DEFAULT)`を実行する。
+5. libcurlの初期化結果を確認する。
+6. 成功した場合、`m_initialized`を`true`にする。
+
+初期化に失敗した場合は`false`を返す。
+
+すでに初期化済みの場合は、重複して`curl_global_init()`を実行せず、成功として扱う。
+
+HTTPS URL以外は初期化対象としない。
+
+### 3.5 sendSensorData()
+
+```cpp
+bool sendSensorData(const SensorData& data);
+```
+
+**引数**
+
+| 引数 | 型 | 意味 |
+|---|---|---|
+| `data` | `const SensorData&` | 送信対象のセンサーデータ |
+
+**戻り値**
+
+| 戻り値 | 意味 |
+|---|---|
+| `true` | HTTP送信成功 |
+| `false` | HTTP送信失敗 |
+
+1回のHTTP送信を担当する。Retryは実施しない。
+
+### 3.6 getLastHttpStatusCode()
+
+```cpp
+long getLastHttpStatusCode() const;
+```
+
+最後に取得したHTTPステータスコードを返す。
+
+HTTPステータスを取得できなかった場合は`0`とする。
+
+### 3.7 isRetryableError()
+
+```cpp
+bool isRetryableError() const;
+```
+
+最後の送信結果がRetry対象かどうかを返す。
+
+Retry回数や待機時間は管理しない。
+
+## 4. 初期化・終了処理
+
+### 4.1 初期化の順序
+
+Communication Processから`initialize()`を呼び出す。
+
+```text
+CloudflareClient生成
+        ↓
+Worker URL確認
+        ↓
+Shared Secret確認
+        ↓
+HTTPS URL確認
+        ↓
+curl_global_init()
+        ↓
+初期化結果確認
+        ↓
+m_initialized = true
+```
+
+URL、Shared Secret、libcurlのいずれかの初期化に失敗した場合は、初期化失敗とする。
+
+Communication Processは初期化失敗時に起動処理を中止する。
+
+### 4.2 libcurlの初期化と終了
+
+libcurlのグローバル初期化は`initialize()`で行い、グローバル終了処理はデストラクタで行う。
+
+```text
+initialize()
+    ↓
+curl_global_init()
+    ↓
+HTTP送信処理
+    ↓
+sendSensorData()終了
+    ↓
+CloudflareClient破棄
+    ↓
+curl_global_cleanup()
+```
+
+本システムではCloudflareClientをCommunication Process内で1インスタンス使用する。
+
+`curl_global_cleanup()`は、そのインスタンスが使用するHTTPリクエスト処理をすべて終了した後に実行する。
+
+### 4.3 HTTPリクエスト単位のリソース
+
+`sendSensorData()`では、HTTPリクエストごとに以下を生成する。
+
+| リソース | 生成API | 解放API |
+|---|---|---|
+| CURLオブジェクト | `curl_easy_init()` | `curl_easy_cleanup()` |
+| HTTPヘッダーリスト | `curl_slist_append()` | `curl_slist_free_all()` |
+
+生成に失敗した場合や途中でエラーが発生した場合も、生成済みのリソースを解放してから関数を終了する。
+
+## 5. SensorDataのJSON変換
+
+### 5.1 JSONの項目
+
+SensorDataの各メンバーを、同名のJSON項目へ変換する。
+
+| SensorData | JSON |
+|---|---|
+| `data_id` | `data_id` |
 | `temperature` | `temperature` |
-| `humidity`    | `humidity`    |
-| `timestamp`   | `timestamp`   |
+| `humidity` | `humidity` |
+| `timestamp` | `timestamp` |
 
-例：
+### 5.2 JSON形式
 
-```json id="j6n6f2"
+送信するJSONは以下の形式とする。
+
+```json
 {
   "data_id": 10,
   "temperature": 25.4,
@@ -134,592 +266,197 @@ SensorDataとJSONの対応は以下とする。
 }
 ```
 
-JSON化によって、SensorDataの意味や値を変更してはいけない。
+### 5.3 数値の出力形式
 
----
+温度と湿度は、小数点以下1桁で出力する。
 
-## 8. JSON生成の責務
+実装では以下を使用する。
 
-JSON生成はCloudflareClientが担当する。
-
-そのため、Communication ProcessでJSON文字列を直接組み立てない。
-
-```text id="w6hr6d"
-Communication Process
-        ↓
-SensorData
-        ↓
-CloudflareClient
-        ↓
-JSON生成
-        ↓
-HTTPS POST
+```cpp
+std::fixed
+std::setprecision(1)
 ```
 
-これにより、通信処理をCloudflareClientへ集約する。
+`data_id`と`timestamp`は整数として出力する。
 
----
+### 5.4 データの変更禁止
 
-## 9. Cloudflare Worker URL
+CloudflareClientでは、SensorDataの値や意味を変更しない。
 
-通信先のURLは以下とする。
+- `data_id`を新規生成しない。
+- `timestamp`を通信時刻に変更しない。
+- 温度・湿度の値を再計算しない。
+- Retryのためにデータを書き換えない。
 
-```text id="r8j53b"
-https://raspi-iot.yujimasuda77777.workers.dev/
-```
+JSON生成は`std::ostringstream`を使用する。
 
-URLはプログラム本体に直接埋め込むのではなく、設定値として扱える構成を基本とする。
+## 6. HTTPS送信処理
 
----
+### 6.1 通信先とHTTPヘッダー
 
-## 10. 共有シークレット
+通信先URLはコンストラクタで受け取った`m_workerUrl`を使用する。
 
-Cloudflare Workerとの通信では共有シークレットを使用する。
+HTTPメソッドはPOSTとする。
 
-HTTPヘッダーは以下とする。
+設定するHTTPヘッダーは以下の2つとする。
 
-```text id="kz6pgo"
-X-Edge-IoT-Shared-Secret: <secret>
-```
-
-Raspberry Pi側では、環境変数から取得する。
-
-```text id="q5yq9m"
-CLOUDFLARE_SHARED_SECRET
-```
-
-実際の値をソースコードへ直接記述しない。
-
----
-
-## 11. 共有シークレットの扱い
-
-共有シークレットは機密情報として扱う。
-
-そのため、以下を行わない。
-
-* ソースコードへの直接記述
-* Gitへの登録
-* ログへの出力
-* HTTPレスポンスログへの出力
-
-実際の設定はRaspberry Pi上の設定ファイルで行う。
-
-```text id="z1kq9h"
-/etc/raspberry-pi-edge-iot/communication.env
-```
-
----
-
-## 12. HTTPヘッダー
-
-Cloudflare WorkerへのPOSTでは、少なくとも以下のヘッダーを設定する。
-
-```text id="o1y6dz"
+```text
 Content-Type: application/json
 X-Edge-IoT-Shared-Secret: <secret>
 ```
 
-`Content-Type`によって、送信データがJSONであることを示す。
+Shared Secretは`m_sharedSecret`から取得する。
 
-共有シークレット用ヘッダーによって、Worker側で送信元を確認できるようにする。
+Shared Secretをログへ出力してはならない。
 
----
+### 6.2 HTTPS通信設定
 
-## 13. HTTPS通信
+libcurlに以下を設定する。
 
-CloudflareClientはHTTPSを使用してCloudflare Workerへ接続する。
+| 設定 | libcurlオプション | 値 |
+|---|---|---|
+| 通信先URL | `CURLOPT_URL` | `m_workerUrl` |
+| HTTPメソッド | `CURLOPT_POST` | `1L` |
+| POST本文 | `CURLOPT_POSTFIELDS` | JSON文字列 |
+| HTTPヘッダー | `CURLOPT_HTTPHEADER` | 生成したヘッダーリスト |
+| レスポンス受信関数 | `CURLOPT_WRITEFUNCTION` | `writeCallback` |
+| レスポンス格納先 | `CURLOPT_WRITEDATA` | レスポンス文字列 |
+| 通信全体のタイムアウト | `CURLOPT_TIMEOUT` | `5L` |
+| 接続タイムアウト | `CURLOPT_CONNECTTIMEOUT` | `5L` |
+| TLS証明書検証 | `CURLOPT_SSL_VERIFYPEER` | `1L` |
+| TLSホスト名検証 | `CURLOPT_SSL_VERIFYHOST` | `2L` |
 
-```text id="x8v5e8"
-Raspberry Pi
-     │
-     │ HTTPS
-     ▼
-Cloudflare Worker
-```
+HTTPS通信ではTLS証明書と接続先ホスト名の検証を有効にする。
 
-通信にはHTTPSを使用し、HTTPでは通信しない。
+タイムアウトは通信全体で5秒とする。接続タイムアウトも5秒に設定するが、通信全体のタイムアウトを超えて処理するものではない。
 
----
+### 6.3 レスポンス受信
 
-## 14. HTTPタイムアウト
+HTTPレスポンス本文は`writeCallback()`で受信する。
 
-HTTP通信には5秒のタイムアウトを設定する。
+受信したデータは、`std::string`へ追加する。
 
-```text id="q7n4ae"
-通信開始
-   ↓
-最大5秒
-   ↓
-応答なし
-   ↓
-タイムアウト
-```
+レスポンス本文は通信結果の調査に利用できるよう受信するが、成功・失敗の判定には使用しない。
 
-無期限に通信処理が停止することを防ぐ。
+### 6.4 HTTP送信処理の順序
 
-タイムアウトが発生した場合は、Communication Process側で再送判定を行う。
+`sendSensorData()`の処理順序を以下とする。
 
----
+1. HTTPステータスコードを`0`に戻す。
+2. Retry判定結果を`false`に戻す。
+3. 初期化済みか確認する。
+4. SensorDataからJSON文字列を生成する。
+5. `curl_easy_init()`でCURLオブジェクトを生成する。
+6. HTTPレスポンス格納用の文字列を用意する。
+7. HTTPヘッダーリストを生成する。
+8. libcurlの各通信設定を行う。
+9. `curl_easy_perform()`でHTTP POSTを実行する。
+10. 通信結果を判定する。
+11. HTTPヘッダーリストを解放する。
+12. CURLオブジェクトを解放する。
+13. 送信結果を返す。
 
-## 15. HTTPステータス
+途中でエラーが発生した場合も、生成済みリソースを解放してから終了する。
 
-CloudflareClientはHTTPレスポンスのステータスコードを取得する。
+### 6.5 libcurl APIの戻り値確認
 
-例：
+libcurlの設定APIは戻り値を確認する。
 
-```text id="j7rj0a"
-200 → 成功
-400 → クライアント側エラー
-401 → 認証エラー
-404 → リソースなし
-500 → サーバ側エラー
-503 → サービス利用不可
-```
+対象APIは以下とする。
 
-CloudflareClientはステータスコードを取得してCommunication Processへ返す。
+- `curl_easy_setopt()`
+- `curl_slist_append()`
+- `curl_easy_perform()`
+- `curl_easy_getinfo()`
 
-ステータスコードの意味に基づくリトライ判断はCommunication Process側で行う。
+`curl_easy_setopt()`が失敗した場合はHTTP送信を実行せず、エラーとして終了する。
 
----
+`curl_slist_append()`が失敗した場合はヘッダー生成を中止し、生成済みヘッダーリストを解放する。
 
-## 16. CloudflareClientとリトライの分離
+`curl_easy_getinfo()`が失敗した場合はHTTPステータスを取得できなかったものとして扱う。
 
-CloudflareClient自身は、リトライ回数を管理しない。
+これらのローカル設定・API操作の失敗は、HTTPサーバ側の一時的な障害とは区別し、Retry対象外とする。
 
-例えばHTTP 500が発生した場合、
+## 7. 通信結果・エラー処理
 
-```text id="x5jz1b"
-CloudflareClient
-      ↓
-HTTP 500
-      ↓
-結果を返す
-      ↓
-Communication Process
-      ↓
-再送するか判断
-```
+### 7.1 HTTPステータスの取得
 
-という構成とする。
+`curl_easy_perform()`が成功した場合は、`curl_easy_getinfo()`でHTTPステータスコードを取得する。
 
-これにより、通信処理とリトライ制御を分離する。
+取得した値を`m_lastHttpStatusCode`へ格納する。
 
----
+### 7.2 通信成功の判定
 
-## 17. 通信エラー
+HTTPステータスコードが200以上300未満の場合を成功とする。
 
-HTTPステータスを取得できないような通信エラーも発生する可能性がある。
-
-例：
-
-* DNS解決失敗
-* TCP接続失敗
-* TLS接続失敗
-* 接続タイムアウト
-* レスポンスタイムアウト
-
-この場合、CloudflareClientは通信失敗として結果を返す。
-
----
-
-## 18. 通信結果
-
-CloudflareClientからCommunication Processへは、少なくとも以下の情報を返せるようにする。
-
-```text id="2o3y5q"
-通信成功／失敗
-HTTPステータス
-通信エラー情報
-```
-
-実装では、この情報を扱いやすい形にまとめる。
-
----
-
-## 19. CloudflareClientのインターフェース
-
-CloudflareClientの外部インターフェースは、SensorDataを渡して通信結果を取得できる構成とする。
-
-概念的には以下の形とする。
-
-```text id="f5e6b7"
-CloudflareClient
-        │
-        ├── 初期化
-        │
-        └── SensorData送信
-                │
-                ▼
-           通信結果
-```
-
-具体的な戻り値やメンバー変数は、実装時に本設計に従って定義する。
-
----
-
-## 20. CloudflareClientの初期化
-
-CloudflareClientを使用する前に初期化を行う。
-
-初期化では主に以下を準備する。
-
-* Cloudflare Worker URL
-* 共有シークレット
-* HTTP通信に必要なリソース
-
-イメージは以下とする。
-
-```text id="4scj5k"
-CloudflareClient生成
-        ↓
-設定読み込み
-        ↓
-HTTP通信準備
-        ↓
-送信可能
-```
-
----
-
-## 21. Communication Processからの使用
-
-Communication Processでは、以下のような流れで使用する。
-
-```text id="5w6vcc"
-SensorData受信
-      ↓
-CloudflareClientへ渡す
-      ↓
-HTTP POST
-      ↓
-結果取得
-      ↓
-成功／失敗を判断
-```
-
-CloudflareClient内部のHTTP処理をCommunication Processへ漏らさない。
-
----
-
-## 22. HTTPライブラリ
-
-HTTPS通信にはHTTPクライアントライブラリを使用する。
-
-現在のシステムでは`libcurl`を使用する。
-
-CloudflareClientは、`libcurl`の処理をラップする役割を持つ。
-
-```text id="3o1q5s"
-Communication Process
-        ↓
-CloudflareClient
-        ↓
-libcurl
-        ↓
-HTTPS
-        ↓
-Cloudflare Worker
-```
-
----
-
-## 23. libcurlを直接main.cppから使用しない
-
-Communication Processの`main.cpp`では、libcurl APIを直接使用しない。
-
-例えば、
-
-```text id="e5jzsp"
-main.cpp
-  ↓
-curl_easy_init()
-curl_easy_setopt()
-curl_easy_perform()
-...
-```
-
-という構成にはしない。
-
-代わりに、
-
-```text id="xg8lq5"
-main.cpp
-  ↓
-CloudflareClient
-  ↓
-libcurl
-```
-
-とする。
-
----
-
-## 24. CloudflareClient.cppの責務
-
-`CloudflareClient.cpp`では、CloudflareClientの具体的な処理を実装する。
-
-主な処理は以下とする。
-
-```text id="ddynb9"
-SensorData受信
-      ↓
-JSON生成
-      ↓
-HTTPリクエスト作成
-      ↓
-HTTPヘッダー設定
-      ↓
-タイムアウト設定
-      ↓
-HTTPS POST
-      ↓
-HTTPステータス取得
-      ↓
-結果返却
-```
-
----
-
-## 25. CloudflareClient.hの責務
-
-`CloudflareClient.h`では、CloudflareClientを使用する側に必要な宣言を定義する。
-
-主な内容：
-
-* クラス定義
-* コンストラクタ
-* デストラクタ
-* 初期化関連
-* SensorData送信関数
-* 通信結果を扱うための定義
-* 必要なメンバー変数
-
-実装詳細は`CloudflareClient.cpp`に置く。
-
----
-
-## 26. ヘッダと実装の対応
-
-基本的に、`.h`と`.cpp`の構造を対応させる。
-
-```text id="p8e8x0"
-CloudflareClient.h
-        │
-        ├── CloudflareClient()
-        ├── ~CloudflareClient()
-        ├── initialize()
-        └── sendSensorData()
-                │
-                ▼
-CloudflareClient.cpp
-        │
-        ├── CloudflareClient::CloudflareClient()
-        ├── CloudflareClient::~CloudflareClient()
-        ├── CloudflareClient::initialize()
-        └── CloudflareClient::sendSensorData()
-```
-
-宣言と実装の順序も、できるだけ一致させる。
-
----
-
-## 27. データの変更禁止
-
-CloudflareClientは、通信のためにSensorDataの意味を変更しない。
-
-例えば、
-
-```text id="w4ex1b"
-temperature = 25.4
-humidity = 60.0
-data_id = 10
-timestamp = 1750000000
-```
-
-を受け取った場合、JSONにも同じ値を設定する。
-
----
-
-## 28. data_idの扱い
-
-`data_id`はCloudflareClientで生成しない。
-
-Sensor Processが生成した値をそのままJSONへ設定する。
-
-```text id="8n7jby"
-Sensor Process
-data_id = 10
-      ↓
-Message Queue
-data_id = 10
-      ↓
-Communication Process
-data_id = 10
-      ↓
-CloudflareClient
-data_id = 10
-```
-
----
-
-## 29. timestampの扱い
-
-`timestamp`もCloudflareClientで生成しない。
-
-Sensor Processが設定した値をそのままJSONへ設定する。
-
-通信時刻ではなく、センサ取得時刻を送信する。
-
----
-
-## 30. 通信成功の判定
-
-基本的にはHTTPステータスが2xxの場合を成功とする。
-
-```text id="m7f6c2"
+```text
 HTTP 2xx
     ↓
-CloudflareClient
+送信成功
     ↓
-成功結果
+sendSensorData() = true
 ```
 
-それ以外のHTTPステータスは、Communication Process側でエラーとして扱う。
+HTTPステータスが2xx以外の場合は送信失敗とする。
 
----
+### 7.3 Retry対象の判定
 
-## 31. CloudflareClientのログ
+Retry対象の判定結果は`m_retryableError`へ格納する。
 
-CloudflareClientでは、通信障害の調査に必要な情報をログへ出力できるようにする。
+| 発生内容 | sendSensorData() | Retry対象 |
+|---|---|---|
+| HTTP 2xx | `true` | `false` |
+| HTTP 5xx | `false` | `true` |
+| HTTP 4xx | `false` | `false` |
+| その他のHTTPステータス | `false` | `false` |
+| libcurl通信エラー | `false` | `true` |
+| CURLオブジェクト生成失敗 | `false` | `true` |
+| 初期化未完了 | `false` | `true` |
+| libcurl設定APIの失敗 | `false` | `false` |
+| HTTPヘッダー生成失敗 | `false` | `false` |
+| HTTPステータス取得失敗 | `false` | `false` |
 
-例えば以下を対象とする。
+libcurl通信エラーには、DNS解決失敗、TCP接続失敗、TLS接続失敗、タイムアウトなどが含まれる。
 
-* HTTPステータス
-* 通信エラー
-* タイムアウト
-* 接続失敗
+### 7.4 Communication Processへの結果返却
 
-ただし、共有シークレットなどの機密情報はログへ出力しない。
+Communication Processは、以下の関数を使用して通信結果を取得する。
 
----
-
-## 32. CloudflareClientの終了
-
-Communication Process終了時には、CloudflareClientが使用しているHTTP通信関連リソースを解放する。
-
-```text id="s7nqvx"
-Communication Process終了
-        ↓
-CloudflareClient終了処理
-        ↓
-HTTPリソース解放
-        ↓
-プロセス終了
+```cpp
+client.sendSensorData(data);
+client.getLastHttpStatusCode();
+client.isRetryableError();
 ```
 
----
+送信失敗時に`isRetryableError()`が`true`であれば、Communication Process側でRetryを判断する。
 
-## 33. 設計上のポイント
+`false`の場合は再送しない。
 
-CloudflareClientでは以下を基本方針とする。
+Retry回数と待機時間は08_08_error_retry.mdで定義する。
 
-### 33.1 HTTP処理を隠蔽する
+### 7.5 リソース解放
 
-Communication Processからlibcurlの詳細を隠す。
+HTTP送信処理の終了時には、以下の順序でリソースを解放する。
 
-### 33.2 SensorDataをそのまま送る
+1. `curl_slist_free_all()`でHTTPヘッダーリストを解放する。
+2. `curl_easy_cleanup()`でCURLオブジェクトを解放する。
 
-データの意味や値を変更しない。
+CloudflareClientのデストラクタでは、初期化済みの場合に`curl_global_cleanup()`を実行する。
 
-### 33.3 リトライは担当しない
+### 7.6 ログ出力
 
-CloudflareClientは1回のHTTP送信を担当する。
+通信障害の調査に必要な情報をログへ出力する。
 
-リトライはCommunication Process側で行う。
+対象は以下とする。
 
-### 33.4 設定値と機密情報を分離する
+- 送信対象の`data_id`
+- HTTPステータスコード
+- libcurlの通信エラー内容
+- 初期化失敗
+- HTTP設定・ヘッダー生成の失敗
 
-URLや共有シークレットなどをソースコードへ直接埋め込まない。
-
-### 33.5 通信結果を返す
-
-Communication Processが成功／失敗を判断できる情報を返す。
-
----
-
-## 34. 上位設計との対応
-
-本書は以下の設計を具体化する。
-
-* `03_software_architecture.md`
-
-  * Communication Process
-  * Cloudflare Worker
-
-* `04_data_ipc_communication.md`
-
-  * HTTPS
-  * JSON
-  * HTTP通信
-
-* `05_operation_recovery.md`
-
-  * タイムアウト
-  * 通信エラー
-  * リトライ
-
-* `06_system_management_security.md`
-
-  * 共有シークレット
-  * 設定ファイル
+Shared Secretはログへ出力しない。
 
 ---
 
-## 35. 次の設計書との関係
-
-次の`08_08_error_retry.md`では、通信エラーやHTTPステータスごとの処理と、リトライ回数・待ち時間を具体的に定義する。
-
-```text id="0z8s3f"
-08_06_communication
-        ↓
-CloudflareClient
-        ↓
-通信結果
-        ↓
-08_08_error_retry
-        ↓
-再送判断
-```
-
----
-
-## 36. まとめ
-
-CloudflareClientは、Communication Processから受け取ったSensorDataをCloudflare WorkerへHTTPS POSTするクラスである。
-
-基本的な役割は以下となる。
-
-```text id="zj5j2q"
-SensorData
-    ↓
-CloudflareClient
-    ↓
-JSON生成
-    ↓
-HTTPヘッダー設定
-    ↓
-libcurl
-    ↓
-HTTPS POST
-    ↓
-Cloudflare Worker
-    ↓
-HTTPステータス
-    ↓
-Communication Process
-```
-
-CloudflareClientはHTTP通信の詳細を担当する一方、センサ処理、Message Queue、リトライ制御、D1保存などは担当しない。
-
-これにより、各処理の責務を明確に分離する。
+以上の設計により、CloudflareClientはSensorDataのJSON変換とHTTPS送信を担当し、Communication Processは送信結果に基づくRetry制御を担当する。

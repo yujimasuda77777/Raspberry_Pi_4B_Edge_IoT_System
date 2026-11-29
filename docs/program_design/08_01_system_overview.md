@@ -1,71 +1,84 @@
 # 08_01 プログラム設計：システム概要
 
-## 1. 目的
+## 1. 目的・対象範囲
 
-本書は、Raspberry Pi 4B Edge IoT System におけるプログラム全体の構成と、各プログラム・クラスの役割を定義する。
+本書では、Raspberry Pi 4B Edge IoT SystemのC++プログラム全体の構成と、各プロセス・クラスの責務を定義する。
 
-本書では、システム設計およびソフトウェア設計で定義された構成をもとに、C++プログラムを実装するために必要となるプログラム単位の構成を整理する。
+本書の目的は、上位設計で定義されたソフトウェア構成をC++プログラムに展開し、各機能の実装範囲と責務を明確にすることである。
 
-本書は、以下の設計書とC++ソースコードの間をつなぐ位置付けとする。
+対象はRaspberry Pi 4B上で動作する以下のプログラムとする。
 
-* 要求仕様
-* システムアーキテクチャ
-* ソフトウェアアーキテクチャ
-* データ・IPC・通信設計
-* 運用・復旧設計
-* システム管理・セキュリティ設計
-* プログラム設計
-* C++ソースコード
+- Sensor Process
+- Communication Process
 
----
+また、両プロセスから利用する以下のクラスおよびデータ構造を対象とする。
 
-## 2. 対象範囲
+- Dht11Sensor
+- SensorDataMessageQueue
+- CloudflareClient
+- SensorData
 
-本書で扱う対象は、Raspberry Pi 4B上で動作するC++プログラムとする。
+Cloudflare WorkerおよびCloudflare D1はRaspberry Pi上のC++プログラムではないため、本書ではC++プログラムとの接続関係のみを扱う。
 
-対象となる主なプログラムは以下の2つである。
+各クラスの関数仕様、データ形式、エラー処理の詳細は、後続のプログラム設計書で定義する。
 
-* Sensor Process
-* Communication Process
+## 2. プログラム構成
 
-また、これらのプロセスから利用される以下のクラスも対象とする。
+### 2.1 全体構成
 
-* Dht11Sensor
-* SensorDataMessageQueue
-* CloudflareClient
-* SensorData
-
-Cloudflare WorkerおよびD1はRaspberry Pi上のC++プログラムではないため、本書ではC++プログラムとの接続関係を中心に扱う。
-
----
-
-## 3. プログラム全体構成
-
-Raspberry Pi上のプログラムは、以下の2プロセスに分離する。
+Raspberry Pi上のプログラムは、Sensor ProcessとCommunication Processの2つのプロセスで構成する。
 
 ```text
 Raspberry Pi 4B
 │
 ├── Sensor Process
-│   │
+│   ├── main.cpp
 │   ├── Dht11Sensor
-│   │
 │   └── SensorDataMessageQueue
 │
 └── Communication Process
-    │
+    ├── main.cpp
     ├── SensorDataMessageQueue
-    │
     └── CloudflareClient
 ```
 
-Sensor ProcessはDHT11から温度・湿度を取得し、SensorDataを生成してMessage Queueへ送信する。
+各プロセスは独立した実行ファイルとして実装する。
 
-Communication ProcessはMessage QueueからSensorDataを受信し、Cloudflare WorkerへHTTPS POSTする。
+プロセス間のデータ受け渡しにはPOSIX Message Queueを使用する。
 
----
+### 2.2 Sensor Process
 
-## 4. データの流れ
+Sensor Processは、DHT11から温度・湿度を取得し、SensorDataを生成してMessage Queueへ送信する。
+
+主な処理は以下のとおり。
+
+1. 必要なリソースと機能を初期化する。
+2. DHT11から温度・湿度を取得する。
+3. SensorDataを生成する。
+4. data_idとtimestampを設定する。
+5. Message QueueへSensorDataを送信する。
+6. 次のセンサ取得処理を行う。
+
+センサ取得周期の管理はSensor Processが担当する。
+
+Sensor ProcessはCloudflareとの通信を行わない。
+
+### 2.3 Communication Process
+
+Communication Processは、Message QueueからSensorDataを受信し、Cloudflare WorkerへHTTPS POSTする。
+
+主な処理は以下のとおり。
+
+1. 必要なリソースと機能を初期化する。
+2. Message QueueからSensorDataを受信する。
+3. CloudflareClientへSensorDataを渡す。
+4. Cloudflare WorkerへHTTPS POSTする。
+5. 通信結果に応じた処理を行う。
+6. 次のSensorDataを受信する。
+
+HTTP通信および通信リトライの詳細は、後続の設計書で定義する。
+
+### 2.4 プロセス間のデータの流れ
 
 プログラム全体のデータの流れを以下に示す。
 
@@ -76,15 +89,18 @@ DHT11
   ▼
 Dht11Sensor
   │
-  │ SensorData生成
+  │ 読み取り結果
   ▼
 Sensor Process
   │
-  │ POSIX Message Queue
+  │ SensorData
+  ▼
+POSIX Message Queue
+  │
+  │ SensorData
   ▼
 Communication Process
   │
-  │ SensorData
   ▼
 CloudflareClient
   │
@@ -96,709 +112,254 @@ Cloudflare Worker
 Cloudflare D1
 ```
 
-ブラウザからCloudflare Workerへアクセスした場合は、D1に保存されたデータを取得して表示する。
+Sensor ProcessとCommunication Processは、Message Queueを介してデータを受け渡す。
 
-```text
-Browser
-   │
-   ▼
-Cloudflare Worker
-   │
-   ▼
-Cloudflare D1
-```
+一方のプロセスから、もう一方のプロセスの関数や内部データを直接操作しない。
 
----
+## 3. クラス・データの構成
 
-## 5. プログラム構成要素
+### 3.1 構成要素と責務
 
-本システムで使用する主なプログラム構成要素を以下に示す。
+各構成要素の責務を以下に示す。
 
-| 構成要素                   | 種類   | 主な役割                          |
-| ---------------------- | ---- | ----------------------------- |
-| Sensor Process         | プロセス | センサ値を取得して送信する                 |
-| Communication Process  | プロセス | センサデータを受信してCloudflareへ送信する    |
-| Dht11Sensor            | クラス  | DHT11との通信とセンサ値取得を行う           |
-| SensorDataMessageQueue | クラス  | プロセス間でSensorDataを受け渡す         |
-| CloudflareClient       | クラス  | Cloudflare WorkerとのHTTPS通信を行う |
-| SensorData             | 構造体  | センサデータを保持する                   |
+| 構成要素 | 種類 | 利用プロセス | 責務 |
+|---|---|---|---|
+| Sensor Process | プロセス | - | センサ取得、SensorData生成、Queue送信を制御する |
+| Communication Process | プロセス | - | Queue受信、HTTPS送信、通信結果への対応を制御する |
+| Dht11Sensor | クラス | Sensor Process | GPIOを使用してDHT11から温度・湿度を取得する |
+| SensorDataMessageQueue | クラス | 両プロセス | POSIX Message QueueによるSensorDataの送受信を行う |
+| CloudflareClient | クラス | Communication Process | Cloudflare WorkerとのHTTPS通信を行う |
+| SensorData | 構造体 | 両プロセス | センサデータと識別情報を保持する |
 
----
+### 3.2 Dht11Sensor
 
-## 6. Sensor Process
+Dht11Sensorは、DHT11の読み取りに関する処理を担当する。
 
-### 6.1 役割
+担当範囲は以下のとおり。
 
-Sensor Processは、一定周期でDHT11から温度・湿度を取得し、SensorDataとしてMessage Queueへ送信する。
+- GPIOの初期化と解放
+- DHT11との通信
+- 温度・湿度の読み取り
+- 読み取り結果の返却
 
-Sensor Processはセンサデータを作成する側のプロセスである。
+センサ取得周期、SensorDataの生成、data_idの採番、Message Queueへの送信は担当しない。
 
----
+### 3.3 SensorDataMessageQueue
 
-### 6.2 主な処理
+SensorDataMessageQueueは、POSIX Message Queueの操作を担当する。
 
-Sensor Processでは以下の処理を行う。
+Sensor ProcessではSensorDataの送信に使用する。
 
-1. プログラムを初期化する
-2. DHT11を初期化する
-3. Message Queueをオープンする
-4. 一定周期でDHT11を読み取る
-5. SensorDataを生成する
-6. data_idを設定する
-7. timestampを設定する
-8. Message Queueへ送信する
-9. 次の周期まで待機する
-10. プロセス終了時にリソースを解放する
+Communication ProcessではSensorDataの受信に使用する。
 
----
+Message Queueの作成・オープン方法、送受信方法、エラー時の動作、リソース管理は`08_05_ipc.md`で定義する。
 
-### 6.3 Sensor Processが担当しない処理
+### 3.4 CloudflareClient
 
-Sensor Processは以下の処理を担当しない。
+CloudflareClientは、Cloudflare WorkerとのHTTPS通信を担当する。
 
-* Cloudflare Workerとの通信
-* HTTPS通信
-* D1へのデータ保存
-* HTTPリトライ
-* Cloudflare APIの処理
+担当範囲は以下のとおり。
 
-Sensor Processは、基本的に
+- HTTPS通信の準備
+- SensorDataのJSON変換
+- HTTP POSTリクエストの送信
+- HTTPステータスコードおよび通信結果の取得
+- 通信に使用するリソースの管理
 
-**「センサ値を取得してSensorDataを作り、Message Queueへ渡す」**
+Message Queueの操作、センサデータの生成、プロセス全体の制御、通信リトライの判断は担当しない。
 
-ことに集中する。
+通信リトライの判断と実行制御はCommunication Process側の責務とする。
 
----
+### 3.5 SensorData
 
-## 7. Communication Process
+SensorDataは、Sensor ProcessとCommunication Processの間で受け渡すデータ構造である。
 
-### 7.1 役割
+保持するメンバーは以下のとおり。
 
-Communication Processは、Sensor ProcessからMessage Queue経由でSensorDataを受信し、Cloudflare Workerへ送信する。
+| メンバー | 型 | 内容 |
+|---|---|---|
+| temperature | double | 温度 [℃] |
+| humidity | double | 相対湿度 [%RH] |
+| timestamp | std::int64_t | センサ取得時刻（UTC Unix秒） |
+| data_id | std::uint64_t | センサデータの識別番号 |
 
----
+Sensor ProcessがSensorDataを生成し、data_idとtimestampを設定する。
 
-### 7.2 主な処理
+Communication ProcessおよびCloudflareClientは、受け取ったdata_idとtimestampを変更しない。
 
-Communication Processでは以下の処理を行う。
+各メンバーの型、値の範囲、採番方法、JSON変換時の制約は`08_03_data_design.md`で定義する。
 
-1. プログラムを初期化する
-2. Message Queueをオープンする
-3. CloudflareClientを初期化する
-4. Message QueueからSensorDataを受信する
-5. SensorDataをCloudflareClientへ渡す
-6. Cloudflare WorkerへHTTPS POSTする
-7. 通信結果を確認する
-8. 必要に応じてリトライする
-9. 次のSensorDataを受信する
-10. プロセス終了時にリソースを解放する
+### 3.6 クラス間の利用関係
 
----
-
-### 7.3 Communication Processが担当しない処理
-
-Communication ProcessはDHT11を直接操作しない。
-
-以下の処理はDht11Sensorへ任せる。
-
-* GPIO操作
-* DHT11通信
-* 温度取得
-* 湿度取得
-
-また、HTTPS通信そのものはCloudflareClientへ任せる。
-
----
-
-## 8. Dht11Sensor
-
-### 8.1 役割
-
-Dht11Sensorは、DHT11から温度と湿度を取得するためのクラスである。
-
-Sensor Processから利用される。
-
----
-
-### 8.2 担当する処理
-
-Dht11Sensorは以下を担当する。
-
-* GPIOの初期化
-* DHT11との通信
-* 温度の取得
-* 湿度の取得
-* 読み取り結果の返却
-* センサ読み取りに必要なリソースの管理
-
----
-
-### 8.3 担当しない処理
-
-Dht11Sensorは以下を担当しない。
-
-* 5秒周期の管理
-* data_idの生成
-* timestampの生成
-* Message Queueへの送信
-* Cloudflare通信
-* HTTPリトライ
-
-周期管理などのアプリケーション処理はSensor Processが担当する。
-
----
-
-## 9. SensorData
-
-SensorDataは、Sensor ProcessとCommunication Processの間で受け渡すセンサデータを表す。
-
-基本構造は以下とする。
-
-```text
-SensorData
-├── temperature
-├── humidity
-├── timestamp
-└── data_id
-```
-
-各メンバーの意味は以下のとおり。
-
-| メンバー        | 型      | 内容                 |
-| ----------- | ------ | ------------------ |
-| temperature | double | 温度 [℃]             |
-| humidity    | double | 湿度 [%RH]           |
-| timestamp   | int64  | センサ取得時刻（UTC Unix秒） |
-| data_id     | uint64 | センサデータを識別するID      |
-
-詳細なデータ型や値の扱いについては、`08_03_data_design.md`で定義する。
-
----
-
-## 10. SensorDataMessageQueue
-
-SensorDataMessageQueueは、Sensor ProcessとCommunication Processの間でSensorDataを受け渡すためのクラスである。
-
----
-
-### 10.1 Sensor Process側
-
-Sensor ProcessはMessage QueueへSensorDataを送信する。
-
-```text
-Sensor Process
-      │
-      │ send
-      ▼
-POSIX Message Queue
-```
-
----
-
-### 10.2 Communication Process側
-
-Communication ProcessはMessage QueueからSensorDataを受信する。
-
-```text
-POSIX Message Queue
-      │
-      │ receive
-      ▼
-Communication Process
-```
-
----
-
-### 10.3 Message Queueの役割
-
-Message Queueは、2つのプロセスを直接依存させないための通信手段として使用する。
-
-Sensor ProcessはCommunication Processを直接呼び出さない。
-
-Communication ProcessもSensor Processを直接呼び出さない。
-
-両プロセスはMessage Queueを介してデータを受け渡す。
-
----
-
-## 11. CloudflareClient
-
-CloudflareClientは、Cloudflare WorkerとのHTTPS通信を担当するクラスである。
-
-Communication Processから利用される。
-
----
-
-### 11.1 担当する処理
-
-CloudflareClientは以下を担当する。
-
-* Cloudflare WorkerへのHTTPS接続
-* POSTリクエストの生成
-* SensorDataのJSON化
-* HTTPリクエスト送信
-* HTTPステータスコード取得
-* 通信結果の返却
-
----
-
-### 11.2 担当しない処理
-
-CloudflareClientは以下を担当しない。
-
-* DHT11読み取り
-* Message Queue操作
-* センサ周期管理
-* SensorDataの生成
-* プロセス制御
-
-通信に関する処理をCloudflareClientに集約することで、Communication Processの処理を単純化する。
-
----
-
-## 12. data_idの扱い
-
-data_idはSensor Processで生成する。
-
-Sensor ProcessがSensorDataを生成する際にdata_idを設定する。
-
-```text
-Sensor Process
-      │
-      │ data_idを生成
-      ▼
-SensorData
-      │
-      ▼
-Message Queue
-      │
-      ▼
-Communication Process
-```
-
-Communication Processはdata_idを変更しない。
-
-CloudflareClientもdata_idを変更しない。
-
-同じSensorDataを通信リトライする場合も、同じdata_idを使用する。
-
-これにより、同じデータを再送した場合でも、Cloudflare側で同一データとして識別できる。
-
----
-
-## 13. timestampの扱い
-
-timestampはSensorDataを生成する際に設定する。
-
-timestampはセンサ値を取得した時刻を表し、UTC Unix秒で保持する。
-
-```text
-DHT11読み取り
-      │
-      ▼
-SensorData生成
-      │
-      ├── temperature
-      ├── humidity
-      ├── timestamp
-      └── data_id
-```
-
-Communication Processではtimestampを変更しない。
-
----
-
-## 14. 処理周期
-
-Sensor Processは、5秒周期を基本としてセンサ値を取得する。
-
-概念的な処理は以下のとおり。
-
-```text
-┌──────────────────────────┐
-│ Sensor Process           │
-├──────────────────────────┤
-│ DHT11読み取り            │
-│ SensorData生成           │
-│ Message Queue送信        │
-│                          │
-│ 5秒待機                  │
-│                          │
-│ 次の読み取り             │
-└──────────────────────────┘
-```
-
-5秒周期の管理はSensor Processが担当する。
-
-Dht11Sensor自身は周期を管理しない。
-
----
-
-## 15. エラー処理の基本方針
-
-エラーが発生した場合でも、可能な限りプロセス全体を停止させずに処理を継続する。
-
-### Sensor Process
-
-DHT11読み取りに失敗した場合は、その周期のデータを送信せず、次の周期で再度読み取りを行う。
-
-```text
-読み取り
-  │
-  ├── 成功 → SensorData生成 → Queue送信
-  │
-  └── 失敗 → エラー記録 → 次周期へ
-```
-
-### Communication Process
-
-Cloudflareへの通信に失敗した場合は、通信結果に応じてリトライを行う。
-
-詳細なリトライ条件は `08_08_error_retry.md` で定義する。
-
----
-
-## 16. プロセスを分離する理由
-
-Sensor ProcessとCommunication Processを分離することで、センサ取得処理とネットワーク通信処理を独立させる。
-
-```text
-Sensor Process
-    │
-    │ SensorData
-    ▼
-Message Queue
-    │
-    ▼
-Communication Process
-```
-
-この構成により、以下のような役割分担が明確になる。
-
-### Sensor Process
-
-```text
-センサを読む
-↓
-データを作る
-↓
-データを渡す
-```
-
-### Communication Process
-
-```text
-データを受け取る
-↓
-Cloudflareへ送る
-```
-
-センサ処理とネットワーク処理を1つのプログラムに詰め込まないことを基本方針とする。
-
----
-
-## 17. main.cppの役割
-
-各プロセスの `main.cpp` は、そのプロセス全体の処理を管理する。
-
-ただし、個々の機能をすべて `main.cpp` に記述することは避ける。
-
-例えばSensor Processでは、
-
-```text
-main.cpp
-   │
-   ├── Dht11Sensor
-   │
-   └── SensorDataMessageQueue
-```
-
-という関係にする。
-
-Communication Processでは、
-
-```text
-main.cpp
-   │
-   ├── SensorDataMessageQueue
-   │
-   └── CloudflareClient
-```
-
-という関係にする。
-
-`main.cpp` は「処理の流れ」を担当し、具体的な機能は各クラスに分離する。
-
----
-
-## 18. クラスの基本的な依存関係
-
-プログラム全体の依存関係を以下に示す。
-
-```text
-Sensor Process
- │
- ├── Dht11Sensor
- │
- └── SensorDataMessageQueue
-        │
-        │ POSIX Message Queue
-        │
-        ▼
-Communication Process
- │
- ├── SensorDataMessageQueue
- │
- └── CloudflareClient
-```
-
-SensorDataは両プロセスで共通して使用する。
-
-```text
-              SensorData
-              ▲       ▲
-              │       │
-              │       │
-      Sensor Process   Communication Process
-```
-
----
-
-## 19. 初期化処理
-
-Sensor Processでは、概ね以下の順序で初期化する。
-
-```text
-Sensor Process起動
-      │
-      ▼
-Dht11Sensor初期化
-      │
-      ▼
-Message Queue初期化
-      │
-      ▼
-メインループ開始
-```
-
-Communication Processでは、概ね以下の順序で初期化する。
-
-```text
-Communication Process起動
-      │
-      ▼
-Message Queue初期化
-      │
-      ▼
-CloudflareClient初期化
-      │
-      ▼
-メインループ開始
-```
-
-具体的な初期化処理については、各機能のプログラム設計書で定義する。
-
----
-
-## 20. 終了処理
-
-プロセス終了時には、使用しているリソースを適切に解放する。
-
-Sensor Processでは、主に以下を対象とする。
-
-* DHT11関連リソース
-* GPIO関連リソース
-* Message Queue
-
-Communication Processでは、主に以下を対象とする。
-
-* Message Queue
-* HTTPS通信関連リソース
-* CloudflareClient関連リソース
-
----
-
-## 21. プログラム全体の処理イメージ
-
-全体を単純化すると、以下の処理となる。
+各プロセスとクラスの利用関係を以下に示す。
 
 ```text
 【Sensor Process】
 
-DHT11
-  │
-  ▼
-Dht11Sensor
-  │
-  ▼
-SensorData生成
-  │
-  ▼
-Message Queue
-  │
-  │
-  ▼
+main.cpp
+  ├── Dht11Sensor
+  └── SensorDataMessageQueue
+
+        SensorData
+             │
+             ▼
+      POSIX Message Queue
+
 【Communication Process】
-  │
-  ▼
-SensorData受信
-  │
-  ▼
-CloudflareClient
-  │
-  ▼
-HTTPS POST
-  │
-  ▼
-Cloudflare Worker
-  │
-  ▼
-D1
+
+main.cpp
+  ├── SensorDataMessageQueue
+  └── CloudflareClient
 ```
 
----
+各プロセスのmain.cppは処理全体の制御を担当し、個別機能の詳細は各クラスに分離する。
 
-## 22. プログラム設計における基本原則
+SensorDataは両プロセスで共通して使用する。
 
-本システムのプログラム設計では、以下を基本原則とする。
+## 4. プロセス間の連携
 
-### 22.1 役割を分ける
+### 4.1 データの受け渡し
 
-1つのクラスや関数に複数の役割を持たせない。
+Sensor Processは、生成したSensorDataをMessage Queueへ送信する。
 
----
-
-### 22.2 main.cppを複雑にしない
-
-`main.cpp` は処理の流れを分かりやすくすることを優先する。
-
----
-
-### 22.3 センサ処理と通信処理を分離する
-
-DHT11の処理とCloudflareへの通信処理を直接結び付けない。
-
----
-
-### 22.4 データを共通化する
-
-Sensor ProcessとCommunication Processの間では、SensorDataを共通のデータ構造として使用する。
-
----
-
-### 22.5 クラスの責任を明確にする
-
-各クラスが「何をするクラスなのか」を明確にし、他のクラスの仕事をできるだけ担当させない。
-
----
-
-### 22.6 設計と実装を対応させる
-
-プログラム設計書に記載したクラス、関数、データ構造と、実際のC++ソースコードが対応するようにする。
-
-設計書に存在しない処理を実装側で独自に追加する場合は、設計変更として扱う。
-
----
-
-## 23. 上位設計との関係
-
-本書は、上位設計で定義されたシステム構成をC++プログラムへ展開するための設計書である。
-
-```text
-要求仕様
-   ↓
-システムアーキテクチャ
-   ↓
-ソフトウェアアーキテクチャ
-   ↓
-データ・IPC・通信設計
-   ↓
-運用・復旧設計
-   ↓
-システム管理・セキュリティ設計
-   ↓
-プログラム設計
-   ↓
-C++実装
-```
-
-プログラム設計では、上位設計をそのまま繰り返すのではなく、
-
-* どのプロセスが担当するか
-* どのクラスが担当するか
-* どのデータを受け渡すか
-* どのクラスがどのクラスを利用するか
-* どこでエラーを処理するか
-
-を具体化する。
-
----
-
-## 24. 今後の詳細設計
-
-本書で定義した全体構成をもとに、以下の文書で各部分を詳細化する。
-
-### 08_02_file_structure.md
-
-ソースコードのディレクトリ構成、ヘッダファイル、cppファイル、設定ファイル、systemdファイルの構成を定義する。
-
-### 08_03_data_design.md
-
-SensorData、data_id、timestamp、JSONデータなどのデータ構造を定義する。
-
-### 08_04_sensor.md
-
-Dht11SensorおよびSensor Processの詳細設計を定義する。
-
-### 08_05_ipc.md
-
-POSIX Message QueueおよびSensorDataMessageQueueの詳細設計を定義する。
-
-### 08_06_communication.md
-
-Communication Processの詳細設計を定義する。
-
-### 08_07_cloudflare_client.md
-
-CloudflareClientおよびCloudflare WorkerとのHTTPS通信の詳細設計を定義する。
-
-### 08_08_error_retry.md
-
-センサエラー、Message Queueエラー、HTTPエラー、通信リトライなどの詳細設計を定義する。
-
-### 08_09_process_flow.md
-
-Sensor ProcessおよびCommunication Processの処理フロー、シーケンスを定義する。
-
-### 08_10_source_mapping.md
-
-プログラム設計と実際のC++ソースコードとの対応関係を定義する。
-
----
-
-## 25. まとめ
-
-本システムのRaspberry Pi側プログラムは、以下の2プロセスを中心に構成する。
+Communication Processは、Message QueueからSensorDataを受信する。
 
 ```text
 Sensor Process
-    │
-    │ SensorData
-    ▼
+      │
+      │ SensorData送信
+      ▼
 POSIX Message Queue
-    │
-    ▼
+      │
+      │ SensorData受信
+      ▼
 Communication Process
-    │
-    │ HTTPS
-    ▼
-Cloudflare Worker
 ```
 
-Sensor Processはセンサデータの取得とMessage Queueへの送信を担当する。
+送信側と受信側で同じSensorDataのデータ構造を使用する。
 
-Communication ProcessはMessage Queueからの受信とCloudflare Workerへの送信を担当する。
+Message Queueの名前、属性、メッセージサイズ、送受信時の動作は`08_05_ipc.md`で定義する。
 
-Dht11Sensor、SensorDataMessageQueue、CloudflareClientは、それぞれの機能をクラスとして分離する。
+### 4.2 Message Queueの利用方針
 
-この構成を基本として、以降のプログラム設計書で各機能を詳細化する。
+Message QueueはSensor ProcessとCommunication Processの間のデータ受け渡しに使用する。
+
+各プロセスのQueue利用方針は以下のとおり。
+
+- Sensor ProcessはMessage Queueを作成またはオープンして送信する。
+- Communication Processは既存のMessage Queueをオープンして受信する。
+- Communication ProcessはMessage Queueを新規作成しない。
+- 各プロセスは、自身が使用するQueueのハンドルを管理する。
+- Queueの削除とハンドルのクローズは区別する。
+
+具体的なAPIの使用方法と異常時の処理は`08_05_ipc.md`で定義する。
+
+### 4.3 SensorDataの識別情報
+
+data_idとtimestampはSensor Processで設定する。
+
+Communication Processは、受信したSensorDataの識別情報を変更せずにCloudflareClientへ渡す。
+
+HTTP通信を再試行する場合も、同じSensorDataを使用する。
+
+Cloudflare側では`(data_id, timestamp)`の組み合わせを使用してデータの重複を判定する。
+
+## 5. 処理制御の基本方針
+
+### 5.1 main.cppの役割
+
+各プロセスのmain.cppは、プロセス全体の処理を制御する。
+
+主な役割は以下のとおり。
+
+- 必要なクラスの生成
+- リソースの初期化
+- 各クラスの機能呼び出し
+- メイン処理の制御
+- エラー発生時の継続・再試行・終了判断
+- 終了時のリソース解放
+
+main.cppにセンサ通信、POSIX Message Queueの詳細操作、HTTPS通信の詳細処理を直接記述しない。
+
+個別機能は対応するクラスに分離する。
+
+### 5.2 初期化と終了処理
+
+各プロセスは、処理開始前に必要なクラスとリソースを初期化する。
+
+初期化の依存関係と順序は、各プロセスの詳細設計で定義する。
+
+終了時には、各プロセスが使用しているリソースを解放する。
+
+リソースの所有者、解放方法、解放順序は、それぞれのクラス設計およびプロセス設計で明確にする。
+
+### 5.3 エラー処理の責務
+
+機能クラスは、自身が担当する処理のエラーを検出し、呼び出し元へ結果を返す。
+
+プロセス側は、その結果に基づいて処理を継続するか、再試行するか、終了するかを判断する。
+
+基本的な責務分担は以下のとおり。
+
+| 対象 | エラー検出・報告 | 継続・再試行・終了判断 |
+|---|---|---|
+| Dht11Sensor | Dht11Sensor | Sensor Process |
+| SensorDataMessageQueue | SensorDataMessageQueue | 利用するプロセス |
+| CloudflareClient | CloudflareClient | Communication Process |
+
+具体的なエラー条件、戻り値、ログ出力、再試行条件、終了条件は各詳細設計書で定義する。
+
+### 5.4 Sensor Processの制御
+
+Sensor Processは、センサ取得周期を管理する。
+
+Dht11Sensorによる読み取り結果を確認し、正常に取得できた場合にSensorDataを生成する。
+
+生成したSensorDataをMessage Queueへ送信する。
+
+センサ読み取りやQueue送信でエラーが発生した場合の処理は、各エラー条件に応じて制御する。
+
+### 5.5 Communication Processの制御
+
+Communication Processは、Message Queueからの受信とCloudflareへの送信を制御する。
+
+受信したSensorDataをCloudflareClientへ渡し、通信結果を確認する。
+
+通信失敗時の再試行条件や、再試行終了後の処理は`08_08_error_retry.md`で定義する。
+
+### 5.6 設計と実装の対応
+
+プログラム設計書に定義したプロセス、クラス、データ構造、関数仕様と、C++ソースコードの実装内容を対応させる。
+
+実装に必要な仕様が不足している場合は、実装側で独自に判断して補わず、設計を確認・更新する。
+
+## 6. 詳細設計との対応
+
+本書で定義した全体構成をもとに、以下の設計書で各機能を詳細化する。
+
+| 設計書 | 定義する内容 |
+|---|---|
+| 08_02_file_structure.md | ディレクトリ構成、ソースファイル、ヘッダファイル、設定ファイル、ビルド構成 |
+| 08_03_data_design.md | SensorData、data_id、timestamp、JSONデータ、データ型と値の制約 |
+| 08_04_sensor.md | Dht11Sensor、Sensor Processのクラス・関数・処理フロー |
+| 08_05_ipc.md | SensorDataMessageQueue、POSIX Message Queueの属性・操作・エラー処理 |
+| 08_06_communication.md | Communication Processのクラス・関数・受信から送信までの処理 |
+| 08_07_cloudflare_client.md | CloudflareClient、libcurl、HTTPSリクエスト、JSON変換、通信結果 |
+| 08_08_error_retry.md | エラー分類、エラー処理、HTTP通信リトライ、再試行条件 |
+| 08_09_process_flow.md | 各プロセスの処理フロー、初期化・終了、プロセス間連携 |
+| 08_10_source_mapping.md | 設計項目とC++ソースコードの対応関係 |
+
+各設計書では、実装に必要な情報を具体的に定義する。
+
+特にクラス設計では、必要に応じて以下を明記する。
+
+- メンバ変数とデータ型
+- コンストラクタとデストラクタ
+- public関数とprivate関数
+- 関数の引数と戻り値
+- 関数内の処理順序
+- 使用するライブラリおよびOS API
+- エラー条件と戻り値
+- リソースの所有と解放方法
+
+これらの情報を各機能の責務に応じて配置し、設計書全体で実装に必要な仕様を網羅する。
