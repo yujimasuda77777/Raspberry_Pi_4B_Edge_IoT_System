@@ -415,7 +415,9 @@ Retry対象の判定結果は`m_retryableError`へ格納する。
 | libcurl設定APIの失敗 | `false` | `false` |
 | HTTPヘッダー生成失敗 | `false` | `false` |
 | HTTPステータス取得失敗 | `false` | `false` |
+| URL形式不正（CURLE_URL_MALFORMAT）| `false` | `false` |
 
+URL形式不正は通信先の設定に起因するエラーであり、一時的な通信障害ではないためRetry対象外とする。
 libcurl通信エラーには、DNS解決失敗、TCP接続失敗、TLS接続失敗、タイムアウトなどが含まれる。
 
 ### 7.4 Communication Processへの結果返却
