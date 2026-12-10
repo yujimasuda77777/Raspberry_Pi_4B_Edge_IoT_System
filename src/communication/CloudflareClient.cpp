@@ -415,6 +415,7 @@ bool CloudflareClient::sendSensorData(
     bool success = false;
 
     // libcurlの通信処理が失敗した場合はエラーを出力する
+    // libcurlの通信処理が失敗した場合はエラーを出力する
     if (result != CURLE_OK)
     {
         std::cerr
@@ -425,8 +426,16 @@ bool CloudflareClient::sendSensorData(
             << curl_easy_strerror(result)
             << std::endl;
 
-        // libcurlの通信エラーをRetry対象として記録する
-        m_retryableError = true;
+        // URL形式不正は設定上の問題であり、Retry対象外とする
+        if (result == CURLE_URL_MALFORMAT)
+        {
+            m_retryableError = false;
+        }
+        // その他のlibcurl通信エラーはRetry対象とする
+        else
+        {
+            m_retryableError = true;
+        }
     }
     else
     {
