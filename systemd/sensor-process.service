@@ -1,6 +1,10 @@
+
 [Unit]
 Description=Raspberry Pi 4B Edge IoT Sensor Process
-After=local-fs.target
+Wants=communication-process.service
+After=communication-process.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple

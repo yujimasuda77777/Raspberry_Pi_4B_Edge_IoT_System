@@ -1,3 +1,4 @@
+
 # 08_09 プロセスフロー設計
 
 ## 1. 目的・対象範囲
@@ -45,6 +46,40 @@ Cloudflare D1
 Sensor Processは通信処理の完了を待たず、Queueへの送信後に次のセンサー処理へ進む。
 
 Communication ProcessはQueueからデータを受信し、1件ずつHTTPS送信する。
+
+### 2.2 systemdによる起動順序
+
+systemdによる通常起動時は、以下の順序とする。
+
+```text
+Raspberry Pi OS起動
+  |
+  v
+systemd
+  |
+  v
+Communication Process起動
+  |
+  v
+Sensor Process起動
+  |
+  v
+両プロセスの初期化完了
+  |
+  v
+通常処理
+```
+
+systemd Unitでは、Sensor Process側に以下の設定を行う。
+
+- Wants=communication-process.service
+- After=communication-process.service
+
+これにより、Sensor Processの起動時にはCommunication Processの起動が要求され、Communication Processの起動処理後にSensor Processが起動する。
+
+ただし、Communication Processが起動に失敗した場合でもSensor Processの起動を妨げない。
+
+Communication ProcessはQueueが存在しない場合に1秒間隔で接続を再試行するため、Queueの作成タイミングに依存せず動作できる。
 
 ## 3. Sensor Processの起動・定常処理・終了
 
@@ -359,7 +394,11 @@ Sensor Process停止
 Communication Process停止
 ```
 
-Sensor Processを先に停止し、その後Communication Processを停止する。
+systemdのUnit間の順序設定により、Sensor Processを先に停止し、その後Communication Processを停止する。
+
+Sensor ProcessのUnitにはCommunication Processに対する`After=`を設定する。
+
+systemdでは起動順序と停止順序が逆になるため、Communication Processが先に起動し、Sensor Processが先に停止する。
 
 Communication Process停止時にQueue内の未受信データをすべて送信し終える保証は設けない。未処理データはQueueが残っている間は保持されるが、永続保存は保証しない。
 
