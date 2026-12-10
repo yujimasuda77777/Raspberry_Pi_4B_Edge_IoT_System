@@ -78,7 +78,8 @@ public:
     /**
      * @brief Message Queueを削除する
      *
-     * Process終了時のリソース解放に使用する。
+     * Queue自体を明示的に削除する場合に使用する。
+     * 通常のProcess終了時には使用しない。
      */
     bool unlinkQueue();
 

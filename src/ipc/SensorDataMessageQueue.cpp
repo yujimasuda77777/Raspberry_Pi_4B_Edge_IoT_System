@@ -41,6 +41,13 @@ SensorDataMessageQueue::~SensorDataMessageQueue()
  */
 bool SensorDataMessageQueue::initialize()
 {
+    // すでにオープン済みの場合は再オープンしない
+    if (m_opened)
+    {
+        m_lastError = 0;
+        return true;
+    }
+
     // 初期化前にエラー番号をクリアする
     m_lastError = 0;
 
@@ -80,14 +87,14 @@ bool SensorDataMessageQueue::openQueue()
     }
 
     // Queueを指定した属性とアクセス権でオープンする
-    m_queueDescriptor = mq_open(
+    const mqd_t queueDescriptor = mq_open(
         m_queueName.c_str(),
         flags,
         QUEUE_PERMISSIONS,
         &attributes);
 
     // オープンに失敗した場合はエラー番号を保存する
-    if (m_queueDescriptor == static_cast<mqd_t>(-1))
+    if (queueDescriptor == static_cast<mqd_t>(-1))
     {
         m_lastError = errno;
 
@@ -101,6 +108,9 @@ bool SensorDataMessageQueue::openQueue()
 
         return false;
     }
+
+    // オープンしたdescriptorをメンバー変数に保存する
+    m_queueDescriptor = queueDescriptor;
 
     // オープン済み状態に設定する
     m_opened = true;
@@ -137,7 +147,7 @@ bool SensorDataMessageQueue::send(const SensorData& data)
      * O_NONBLOCKを付けたdescriptorを別途使用する。
      */
     // 送信用の非ブロッキングdescriptorを取得する
-    mqd_t nonBlockingDescriptor = mq_open(
+    const mqd_t nonBlockingDescriptor = mq_open(
         m_queueName.c_str(),
         O_WRONLY | O_NONBLOCK);
 
@@ -162,19 +172,39 @@ bool SensorDataMessageQueue::send(const SensorData& data)
         sizeof(SensorData),
         0);
 
-    // 後続処理でerrnoが変化する前にエラー番号を保存する
-    const int savedErrno = (result == -1) ? errno : 0;
+    // descriptorを閉じる前に送信処理のエラー番号を保存する
+    const int sendError = (result == -1) ? errno : 0;
 
     // 送信処理で使用したdescriptorを閉じる
-    mq_close(nonBlockingDescriptor);
+    const int closeResult =
+        mq_close(nonBlockingDescriptor);
+
+    // descriptorのクローズに失敗した場合はエラーを記録する
+    if (closeResult == -1)
+    {
+        const int closeError = errno;
+
+        std::cerr
+            << "Message Queue send descriptor close failed. "
+            << "error="
+            << std::strerror(closeError)
+            << std::endl;
+
+        // 送信自体が成功している場合はクローズエラーを保存する
+        if (result != -1)
+        {
+            m_lastError = closeError;
+        }
+    }
 
     // 送信に失敗した場合はエラーの種類に応じてログを出力する
     if (result == -1)
     {
-        m_lastError = savedErrno;
+        // 送信時のエラー番号を保存する
+        m_lastError = sendError;
 
         // Queueが満杯の場合は送信データを破棄したことを出力する
-        if (savedErrno == EAGAIN)
+        if (sendError == EAGAIN)
         {
             std::cerr
                 << "IPC Message Queue is full. "
@@ -186,14 +216,19 @@ bool SensorDataMessageQueue::send(const SensorData& data)
             std::cerr
                 << "Message Queue send failed. "
                 << "error="
-                << std::strerror(savedErrno)
+                << std::strerror(sendError)
                 << std::endl;
         }
 
         return false;
     }
 
-    m_lastError = 0;
+    // 送信処理が成功した場合は送信成功として扱う
+    // クローズエラーがあった場合は上で保存したエラー番号を維持する
+    if (closeResult != -1)
+    {
+        m_lastError = 0;
+    }
 
     return true;
 }
@@ -276,9 +311,27 @@ void SensorDataMessageQueue::close()
     }
 
     // オープン中のQueue descriptorを閉じる
-    mq_close(m_queueDescriptor);
+    const int result =
+        mq_close(m_queueDescriptor);
 
-    // descriptorを未オープン状態の値に戻す
+    // クローズに失敗した場合はエラー番号を保存してログを出力する
+    if (result == -1)
+    {
+        m_lastError = errno;
+
+        std::cerr
+            << "Message Queue close failed. "
+            << "error="
+            << std::strerror(m_lastError)
+            << std::endl;
+    }
+    else
+    {
+        m_lastError = 0;
+    }
+
+    // クローズ処理後はdescriptorを未オープン状態に戻す
+    // 再度close()が呼ばれたときの二重クローズを防止する
     m_queueDescriptor = static_cast<mqd_t>(-1);
     m_opened = false;
 }
@@ -294,17 +347,24 @@ bool SensorDataMessageQueue::unlinkQueue()
         // 既に削除されている場合は成功として扱う
         if (errno == ENOENT)
         {
+            m_lastError = 0;
             return true;
         }
+
+        // 削除に失敗した場合はエラー番号を保存する
+        m_lastError = errno;
 
         std::cerr
             << "Message Queue unlink failed. "
             << "error="
-            << std::strerror(errno)
+            << std::strerror(m_lastError)
             << std::endl;
 
         return false;
     }
+
+    // 削除成功時はエラー番号をクリアする
+    m_lastError = 0;
 
     return true;
 }
