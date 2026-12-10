@@ -76,33 +76,50 @@ Raspberry Pi OSの通常起動時には、Sensor ProcessおよびCommunication P
 sequenceDiagram
     participant OS as Raspberry Pi OS
     participant SD as systemd
-    participant SP as Sensor Process
     participant CP as Communication Process
+    participant SP as Sensor Process
     participant IPC as IPC Message Queue
 
     OS->>SD: OS起動
-    SD->>SP: 起動
-    SD->>CP: 起動
+    SD->>CP: Communication Process起動
+    SD->>SP: Sensor Process起動（CPの起動開始後）
 
-    CP->>IPC: 既存Queueへの接続
-    SP->>IPC: Queue生成・初期化
+    CP->>IPC: 既存Queueへの接続を試行
+    alt Queueが存在しない
+        CP->>CP: 1秒間隔で接続を再試行
+        SP->>IPC: Queue生成・初期化
+        CP->>IPC: Queueへの接続成功
+    else Queueが存在する
+        CP->>IPC: Queueへの接続成功
+        SP->>IPC: Queueへ接続
+    end
 
-    SP->>SP: 初期化
-    CP->>CP: 初期化
+    SP->>SP: 初期化完了
+    CP->>CP: 初期化完了
 
     SP->>SP: RUNNING
     CP->>CP: RUNNING
 ```
 
+
+
 OS起動後にユーザーが手動でProcessを起動する必要がない構成とする。
 
-各Processの起動順序に依存せず、IPC Message Queueの利用準備が完了した後に通常処理へ移行できる構成とする。
+systemdによるUnitの起動順序は、Communication Processを先、Sensor Processを後とする。
+
+ただし、Communication ProcessはQueueが存在しない場合に接続を再試行するため、Queueの生成完了を待ってからSensor Processを起動する必要はない。
+
+各Processは、IPC Message Queueの利用準備が完了した後に通常処理へ移行する。
 
 ### 19.5 起動順序
 
 Sensor ProcessとCommunication Processは独立したProcessとして起動する。
 
 ただし、IPC Message Queueの生成・接続については、以下の責務分担を適用する。
+
+両Processは独立したProcessとして動作するが、systemdによるUnitの起動順序はCommunication Processを先、Sensor Processを後とする。
+
+この起動順序は、Process間の親子関係や直接的な起動制御を意味するものではない。
 
 #### Sensor Process
 

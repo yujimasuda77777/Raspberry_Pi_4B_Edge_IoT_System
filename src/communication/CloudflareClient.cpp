@@ -415,7 +415,6 @@ bool CloudflareClient::sendSensorData(
     bool success = false;
 
     // libcurlの通信処理が失敗した場合はエラーを出力する
-    // libcurlの通信処理が失敗した場合はエラーを出力する
     if (result != CURLE_OK)
     {
         std::cerr

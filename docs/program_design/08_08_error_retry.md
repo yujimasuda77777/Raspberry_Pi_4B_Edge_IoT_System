@@ -191,7 +191,7 @@ Queueの削除は通常のエラー処理や終了処理には含めない。
 
 ### 5.1 HTTPS通信エラー
 
-Cloudflare Workerとの通信でlibcurlの通信エラーが発生した場合は、リトライ対象とする。
+Cloudflare Workerとの通信でlibcurlの通信エラーが発生した場合は、原則としてリトライ対象とする。
 
 対象となるエラーの例：
 
@@ -200,7 +200,9 @@ Cloudflare Workerとの通信でlibcurlの通信エラーが発生した場合�
 - TLS接続失敗
 - 接続タイムアウト
 - レスポンスタイムアウト
-- その他のlibcurl通信エラー
+- その他の通信処理中に発生したlibcurlエラー
+
+ただし、CURLE_URL_MALFORMATはURL形式不正を示すエラーであり、設定上の問題としてリトライ対象外とする。
 
 CloudflareClientは1回のHTTPS送信を実行し、通信結果とリトライ要否をCommunication Processへ返す。
 
