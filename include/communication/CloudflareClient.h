@@ -37,7 +37,7 @@ public:
     /**
      * @brief SensorDataをCloudflare Workerへ送信する
      *
-     * @param data 送信するSensorData
+     * @param data 送信対象のSensorData
      *
      * @return true 送信成功
      * @return false 送信失敗

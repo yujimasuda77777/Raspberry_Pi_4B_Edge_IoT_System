@@ -40,6 +40,13 @@ public:
     bool initialize();
 
     /**
+     * @brief 最後に発生したエラー番号を取得する
+     *
+     * @return エラー番号。エラーがない場合は0
+     */
+    int getLastError() const;
+
+    /**
      * @brief SensorDataをQueueへ送信する
      *
      * Queue Fullの場合は待機せず失敗する。
@@ -100,6 +107,11 @@ private:
      * @brief Queueがオープン済みか
      */
     bool m_opened;
+
+    /**
+     * @brief 最後に発生したエラー番号
+     */
+    int m_lastError;
 };
 
 #endif

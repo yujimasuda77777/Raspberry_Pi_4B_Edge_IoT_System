@@ -1,6 +1,6 @@
 #include "ipc/SensorDataMessageQueue.h"  // SensorDataMessageQueueクラスの宣言を読み込む
 
-#include <cerrno>       // errnoおよびEAGAIN、EINTR、ENOENTなどのエラー番号を使用する
+#include <cerrno>       // errnoおよびEAGAIN、EINTR、ENOENT、EMSGSIZEを使用する
 #include <cstring>      // strerror()でエラー番号に対応する文字列を取得する
 #include <fcntl.h>      // O_RDWR、O_WRONLY、O_CREAT、O_NONBLOCKなどのフラグを使用する
 #include <iostream>     // std::cout、std::cerrでログを出力する
@@ -18,11 +18,12 @@ constexpr mode_t QUEUE_PERMISSIONS = 0660;
 SensorDataMessageQueue::SensorDataMessageQueue(
     const std::string& queueName,
     bool createQueue)
-    // Queue名、作成有無、未オープン状態をメンバ変数に設定する
+    // Queue名、作成有無、未オープン状態、エラーなしを設定する
     : m_queueName(queueName),
       m_createQueue(createQueue),
       m_queueDescriptor(static_cast<mqd_t>(-1)),
-      m_opened(false)
+      m_opened(false),
+      m_lastError(0)
 {
 }
 
@@ -40,8 +41,20 @@ SensorDataMessageQueue::~SensorDataMessageQueue()
  */
 bool SensorDataMessageQueue::initialize()
 {
+    // 初期化前にエラー番号をクリアする
+    m_lastError = 0;
+
     // Queueの作成またはオープンを実行する
     return openQueue();
+}
+
+/**
+ * @brief 最後に発生したエラー番号を取得する
+ */
+int SensorDataMessageQueue::getLastError() const
+{
+    // 保存しているエラー番号を返す
+    return m_lastError;
 }
 
 /**
@@ -60,7 +73,7 @@ bool SensorDataMessageQueue::openQueue()
     // 読み書き用のアクセスフラグを設定する
     int flags = O_RDWR;
 
-    // 指定されている場合はQueue作成フラグを追加する
+    // 指定されている場合だけQueue作成フラグを追加する
     if (m_createQueue)
     {
         flags |= O_CREAT;
@@ -73,15 +86,17 @@ bool SensorDataMessageQueue::openQueue()
         QUEUE_PERMISSIONS,
         &attributes);
 
-    // オープンに失敗した場合はエラーを出力する
+    // オープンに失敗した場合はエラー番号を保存する
     if (m_queueDescriptor == static_cast<mqd_t>(-1))
     {
+        m_lastError = errno;
+
         std::cerr
             << "Message Queue open failed. "
             << "name="
             << m_queueName
             << " error="
-            << std::strerror(errno)
+            << std::strerror(m_lastError)
             << std::endl;
 
         return false;
@@ -89,6 +104,7 @@ bool SensorDataMessageQueue::openQueue()
 
     // オープン済み状態に設定する
     m_opened = true;
+    m_lastError = 0;
 
     std::cout
         << "IPC Message Queue initialized. "
@@ -107,6 +123,8 @@ bool SensorDataMessageQueue::send(const SensorData& data)
     // Queueがオープンされていない場合は送信しない
     if (!m_opened)
     {
+        m_lastError = EBADF;
+
         std::cerr
             << "Message Queue is not opened."
             << std::endl;
@@ -123,13 +141,15 @@ bool SensorDataMessageQueue::send(const SensorData& data)
         m_queueName.c_str(),
         O_WRONLY | O_NONBLOCK);
 
-    // descriptorの取得に失敗した場合はエラーを出力する
+    // descriptorの取得に失敗した場合はエラー番号を保存する
     if (nonBlockingDescriptor == static_cast<mqd_t>(-1))
     {
+        m_lastError = errno;
+
         std::cerr
             << "Message Queue send open failed. "
             << "error="
-            << std::strerror(errno)
+            << std::strerror(m_lastError)
             << std::endl;
 
         return false;
@@ -143,7 +163,7 @@ bool SensorDataMessageQueue::send(const SensorData& data)
         0);
 
     // 後続処理でerrnoが変化する前にエラー番号を保存する
-    const int savedErrno = errno;
+    const int savedErrno = (result == -1) ? errno : 0;
 
     // 送信処理で使用したdescriptorを閉じる
     mq_close(nonBlockingDescriptor);
@@ -151,6 +171,8 @@ bool SensorDataMessageQueue::send(const SensorData& data)
     // 送信に失敗した場合はエラーの種類に応じてログを出力する
     if (result == -1)
     {
+        m_lastError = savedErrno;
+
         // Queueが満杯の場合は送信データを破棄したことを出力する
         if (savedErrno == EAGAIN)
         {
@@ -171,6 +193,8 @@ bool SensorDataMessageQueue::send(const SensorData& data)
         return false;
     }
 
+    m_lastError = 0;
+
     return true;
 }
 
@@ -179,9 +203,14 @@ bool SensorDataMessageQueue::send(const SensorData& data)
  */
 bool SensorDataMessageQueue::receive(SensorData& data)
 {
+    // 前回のエラー番号をクリアする
+    m_lastError = 0;
+
     // Queueがオープンされていない場合は受信しない
     if (!m_opened)
     {
+        m_lastError = EBADF;
+
         std::cerr
             << "Message Queue is not opened."
             << std::endl;
@@ -196,11 +225,13 @@ bool SensorDataMessageQueue::receive(SensorData& data)
         sizeof(SensorData),
         nullptr);
 
-    // 受信に失敗した場合はエラー番号を確認する
+    // 受信に失敗した場合はエラー番号を保存する
     if (receivedSize == -1)
     {
+        m_lastError = errno;
+
         // システムコールが割り込まれた場合はエラー出力せずに戻る
-        if (errno == EINTR)
+        if (m_lastError == EINTR)
         {
             return false;
         }
@@ -208,7 +239,7 @@ bool SensorDataMessageQueue::receive(SensorData& data)
         std::cerr
             << "Message Queue receive failed. "
             << "error="
-            << std::strerror(errno)
+            << std::strerror(m_lastError)
             << std::endl;
 
         return false;
@@ -217,6 +248,8 @@ bool SensorDataMessageQueue::receive(SensorData& data)
     // 受信したデータサイズがSensorDataのサイズと一致するか確認する
     if (receivedSize != sizeof(SensorData))
     {
+        m_lastError = EMSGSIZE;
+
         std::cerr
             << "Invalid SensorData size received. "
             << "size="
@@ -225,6 +258,8 @@ bool SensorDataMessageQueue::receive(SensorData& data)
 
         return false;
     }
+
+    m_lastError = 0;
 
     return true;
 }

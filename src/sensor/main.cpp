@@ -1,3 +1,4 @@
+
 #include "common/SensorData.h"                 // SensorData構造体を使用する
 #include "ipc/SensorDataMessageQueue.h"        // センサーデータ送信用Message Queueを使用する
 #include "sensor/Dht11Sensor.h"                // DHT11センサー制御クラスを使用する
@@ -6,6 +7,7 @@
 #include <cstdint>                             // 固定幅の整数型を使用する
 #include <ctime>                               // Unix時刻を取得する
 #include <iostream>                            // 標準出力・標準エラー出力へログを出力する
+#include <string>                              // std::string型を使用する
 #include <thread>                              // スレッドを一定時間停止する
 
 // DHT11を接続するBCM GPIO番号
@@ -167,36 +169,51 @@ int main()
                 temperature,
                 humidity))
         {
-            // 取得したセンサーデータを格納する構造体を初期化する
-            SensorData data{};
+            // センサーデータの取得時刻を秒単位で取得する
+            const std::int64_t timestamp =
+                getCurrentUnixTime();
 
-            // 温度、湿度、取得時刻、識別番号を設定する
-            data.temperature = temperature;
-            data.humidity = humidity;
-            data.timestamp = getCurrentUnixTime();
-            data.data_id = dataId++;
-
-            // 取得したセンサーデータをログに出力する
-            std::cout
-                << "SensorData acquired. "
-                << "data_id="
-                << data.data_id
-                << " temperature="
-                << data.temperature
-                << " humidity="
-                << data.humidity
-                << " timestamp="
-                << data.timestamp
-                << std::endl;
-
-            // センサーデータをMessage Queueへ送信する
-            if (!messageQueue.send(data))
+            // 時刻取得に失敗した場合は、この周期のデータ生成を行わない
+            if (timestamp == -1)
             {
                 std::cerr
-                    << "SensorData IPC send failed. "
+                    << "Failed to get current Unix time. "
+                    << "SensorData was not generated."
+                    << std::endl;
+            }
+            else
+            {
+                // 取得したセンサーデータを格納する構造体を初期化する
+                SensorData data{};
+
+                // 温度、湿度、取得時刻、識別番号を設定する
+                data.temperature = temperature;
+                data.humidity = humidity;
+                data.timestamp = timestamp;
+                data.data_id = dataId++;
+
+                // 取得したセンサーデータをログに出力する
+                std::cout
+                    << "SensorData acquired. "
                     << "data_id="
                     << data.data_id
+                    << " temperature="
+                    << data.temperature
+                    << " humidity="
+                    << data.humidity
+                    << " timestamp="
+                    << data.timestamp
                     << std::endl;
+
+                // センサーデータをMessage Queueへ送信する
+                if (!messageQueue.send(data))
+                {
+                    std::cerr
+                        << "SensorData IPC send failed. "
+                        << "data_id="
+                        << data.data_id
+                        << std::endl;
+                }
             }
         }
         else

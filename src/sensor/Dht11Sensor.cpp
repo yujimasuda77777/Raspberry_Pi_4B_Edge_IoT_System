@@ -1,13 +1,15 @@
+
 #include "sensor/Dht11Sensor.h"  // Dht11Sensorクラスの宣言を読み込む
 
 #include <lgpio.h>      // GPIOチップの操作、GPIO入出力、GPIO確保・解放を行う
+#include <cerrno>       // errnoを使用してエラー番号を取得する
 #include <chrono>       // マイクロ秒・ミリ秒単位の時間を指定する
 #include <cstdint>      // 固定幅の整数型を使用する
+#include <cstring>      // strerror()でエラー内容を文字列化する
 #include <ctime>        // clock_gettime()と時刻情報を使用する
 #include <iostream>     // 標準エラー出力へエラーログを出力する
 #include <thread>       // 指定時間だけ処理を待機させる
 #include <vector>       // GPIO状態変化とパルス幅を可変長配列に格納する
-
 
 /**
  * @brief GPIO状態変化情報
@@ -24,19 +26,37 @@ struct GpioTransition
 /**
  * @brief 単調増加時計から現在時刻をマイクロ秒単位で取得する
  *
- * @return 現在時刻（マイクロ秒）
+ * @param timestampUs 取得した時刻を格納する変数
+ *
+ * @return true  時刻取得成功
+ * @return false 時刻取得失敗
  */
-static std::uint64_t getMonotonicTimeUs()
+static bool getMonotonicTimeUs(std::uint64_t& timestampUs)
 {
     // 秒とナノ秒で時刻を取得するための構造体
     struct timespec timeSpec{};
 
     // 単調増加時計から現在時刻を取得する
-    clock_gettime(CLOCK_MONOTONIC, &timeSpec);
+    if (clock_gettime(CLOCK_MONOTONIC, &timeSpec) != 0)
+    {
+        // 時刻取得に失敗した場合はエラー内容を出力する
+        const int errorNumber = errno;
+
+        std::cerr
+            << "clock_gettime failed. "
+            << "error="
+            << std::strerror(errorNumber)
+            << std::endl;
+
+        return false;
+    }
 
     // 秒とナノ秒をマイクロ秒に換算して合算する
-    return static_cast<std::uint64_t>(timeSpec.tv_sec) * 1000000ULL
+    timestampUs =
+        static_cast<std::uint64_t>(timeSpec.tv_sec) * 1000000ULL
         + static_cast<std::uint64_t>(timeSpec.tv_nsec) / 1000ULL;
+
+    return true;
 }
 
 /**
@@ -253,7 +273,14 @@ bool Dht11Sensor::readRawData(std::uint8_t data[5])
     transitions.reserve(100);
 
     // GPIO状態の監視を開始する時刻を取得する
-    const std::uint64_t startTime = getMonotonicTimeUs();
+    std::uint64_t startTime = 0;
+
+    // 開始時刻の取得に失敗した場合はGPIOを解放して終了する
+    if (!getMonotonicTimeUs(startTime))
+    {
+        releaseGpio();
+        return false;
+    }
 
     // GPIOの監視時間を250ミリ秒に設定する
     constexpr std::uint64_t TIMEOUT_US = 250000ULL;
@@ -265,7 +292,14 @@ bool Dht11Sensor::readRawData(std::uint8_t data[5])
     while (true)
     {
         // 現在時刻を取得する
-        const std::uint64_t currentTime = getMonotonicTimeUs();
+        std::uint64_t currentTime = 0;
+
+        // 時刻取得に失敗した場合はGPIOを解放して終了する
+        if (!getMonotonicTimeUs(currentTime))
+        {
+            releaseGpio();
+            return false;
+        }
 
         // 監視開始から250ミリ秒経過した場合はループを終了する
         if ((currentTime - startTime) >= TIMEOUT_US)

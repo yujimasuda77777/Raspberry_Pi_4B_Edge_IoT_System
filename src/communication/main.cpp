@@ -2,6 +2,7 @@
 #include "communication/CloudflareClient.h"       // Cloudflare Workerへのデータ送信を行うクラスを使用する
 #include "ipc/SensorDataMessageQueue.h"           // IPC Message Queueからセンサーデータを受信するクラスを使用する
 
+#include <cerrno>       // ENOENT、EINTRなどのエラー番号を使用する
 #include <chrono>      // Retry待機時間を指定する
 #include <csignal>     // SIGINT・SIGTERMの登録とシグナル番号を使用する
 #include <cstdlib>     // getenv()で環境変数を取得する
@@ -71,6 +72,31 @@ bool getEnvironmentValue(
     value = environmentValue;
 
     return true;
+}
+
+/**
+ * @brief 終了要求を確認しながら指定秒数待機する
+ */
+bool waitForShutdown(int waitSeconds)
+{
+    // 指定秒数の間、1秒単位で待機する
+    for (int second = 0;
+         second < waitSeconds;
+         ++second)
+    {
+        // 待機中に終了要求があれば待機を中断する
+        if (g_shutdownRequested)
+        {
+            return false;
+        }
+
+        // 1秒間待機する
+        std::this_thread::sleep_for(
+            std::chrono::seconds(1));
+    }
+
+    // 待機終了時にも終了要求を確認する
+    return !g_shutdownRequested;
 }
 
 /**
@@ -167,20 +193,10 @@ bool sendWithRetry(
             << data.data_id
             << std::endl;
 
-        // 指定した秒数だけ待機する
-        for (int second = 0;
-             second < backoffSeconds;
-             ++second)
+        // 終了要求を確認しながら指定秒数だけ待機する
+        if (!waitForShutdown(backoffSeconds))
         {
-            // 待機中に終了要求があれば再送を中止する
-            if (g_shutdownRequested)
-            {
-                return false;
-            }
-
-            // 1秒間待機する
-            std::this_thread::sleep_for(
-                std::chrono::seconds(1));
+            return false;
         }
     }
 
@@ -243,19 +259,59 @@ int main()
         return 1;
     }
 
-    // センサープロセスと共有するMessage Queueオブジェクトを生成する
+    // センサープロセスが作成したMessage Queueをオープンする
     SensorDataMessageQueue messageQueue(
         SENSOR_DATA_QUEUE_NAME,
-        true);
+        false);
 
-    // Message Queueを初期化する
-    if (!messageQueue.initialize())
+    // Message Queueの初期化が成功するまで処理を繰り返す
+    while (!g_shutdownRequested)
     {
+        // Message Queueを初期化する
+        if (messageQueue.initialize())
+        {
+            break;
+        }
+
+        // 初期化失敗のエラー番号を取得する
+        const int errorNumber =
+            messageQueue.getLastError();
+
+        // Queueが存在しない場合だけ再試行する
+        if (errorNumber == ENOENT)
+        {
+            std::cerr
+                << "IPC Message Queue does not exist. "
+                << "Retry after 1 second."
+                << std::endl;
+
+            // 終了要求を確認しながら1秒待機する
+            if (!waitForShutdown(1))
+            {
+                break;
+            }
+
+            continue;
+        }
+
+        // ENOENT以外の初期化エラーは再試行せず終了する
         std::cerr
-            << "IPC Message Queue initialization failed."
+            << "IPC Message Queue initialization failed. "
+            << "error="
+            << errorNumber
             << std::endl;
 
         return 1;
+    }
+
+    // Queue初期化中に終了要求があった場合は終了する
+    if (g_shutdownRequested)
+    {
+        std::cout
+            << "Communication Process stopping."
+            << std::endl;
+
+        return 0;
     }
 
     // Worker URLとShared Secretを指定してクライアントを生成する
@@ -289,18 +345,36 @@ int main()
         // Message Queueからセンサーデータを受信する
         if (!messageQueue.receive(data))
         {
+            // 受信エラー番号を取得する
+            const int errorNumber =
+                messageQueue.getLastError();
+
             // 終了要求が設定されている場合はループを終了する
             if (g_shutdownRequested)
             {
                 break;
             }
 
-            // 受信に失敗したことを出力する
+            // EINTRはシグナルによる割り込みとして受信ループへ戻る
+            if (errorNumber == EINTR)
+            {
+                continue;
+            }
+
+            // その他の受信エラーは1秒待機してから再試行する
             std::cerr
-                << "IPC Message Queue receive failed."
+                << "IPC Message Queue receive failed. "
+                << "Retry after 1 second. "
+                << "error="
+                << errorNumber
                 << std::endl;
 
-            // 次の受信処理へ進む
+            // 終了要求を確認しながら1秒待機する
+            if (!waitForShutdown(1))
+            {
+                break;
+            }
+
             continue;
         }
 

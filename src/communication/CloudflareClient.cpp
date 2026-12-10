@@ -4,6 +4,7 @@
 
 #include <iomanip>   // JSON出力時の小数点以下の桁数を指定する
 #include <iostream>  // 標準出力・標準エラー出力へログを出力する
+#include <limits>    // size_tの最大値を取得する
 #include <sstream>   // 数値と文字列を連結してJSON文字列を組み立てる
 #include <string>    // URL、認証情報、JSON、レスポンスを文字列として扱う
 
@@ -20,6 +21,13 @@ static size_t writeCallback(
     size_t nmemb,
     void* userData)
 {
+    // sizeとnmembの乗算でオーバーフローしないことを確認する
+    if (nmemb != 0 &&
+        size > std::numeric_limits<size_t>::max() / nmemb)
+    {
+        return 0;
+    }
+
     // 今回受信したデータの総バイト数を計算する
     const size_t totalSize =
         size * nmemb;
@@ -28,10 +36,25 @@ static size_t writeCallback(
     std::string* response =
         static_cast<std::string*>(userData);
 
+    // レスポンス格納先が無効な場合は受信失敗を返す
+    if (response == nullptr)
+    {
+        return 0;
+    }
+
     // 受信データをレスポンス文字列の末尾に追加する
-    response->append(
-        contents,
-        totalSize);
+    // メモリ確保などで例外が発生してもC言語のCallback境界を越えないようにする
+    try
+    {
+        response->append(
+            contents,
+            totalSize);
+    }
+    catch (...)
+    {
+        // 受信データを格納できなかったことをlibcurlへ通知する
+        return 0;
+    }
 
     // 処理したバイト数をlibcurlへ返す
     return totalSize;
@@ -57,6 +80,14 @@ CloudflareClient::CloudflareClient(
  */
 CloudflareClient::~CloudflareClient()
 {
+    // libcurlを初期化済みの場合だけグローバル終了処理を行う
+    if (m_initialized)
+    {
+        curl_global_cleanup();
+
+        // libcurlの終了処理が完了したことを記録する
+        m_initialized = false;
+    }
 }
 
 /**
@@ -64,6 +95,12 @@ CloudflareClient::~CloudflareClient()
  */
 bool CloudflareClient::initialize()
 {
+    // すでに初期化済みの場合は重複して初期化しない
+    if (m_initialized)
+    {
+        return true;
+    }
+
     // 送信先URLが空の場合は初期化を中止する
     if (m_workerUrl.empty())
     {
@@ -79,6 +116,16 @@ bool CloudflareClient::initialize()
     {
         std::cerr
             << "Cloudflare Shared Secret is empty."
+            << std::endl;
+
+        return false;
+    }
+
+    // Worker URLがHTTPS形式であることを確認する
+    if (m_workerUrl.compare(0, 8, "https://") != 0)
+    {
+        std::cerr
+            << "Cloudflare Worker URL must use HTTPS."
             << std::endl;
 
         return false;
@@ -174,9 +221,12 @@ bool CloudflareClient::sendSensorData(
     if (curl == nullptr)
     {
         std::cerr
-            << "curl_easy_init failed."
+            << "curl_easy_init failed. "
+            << "data_id="
+            << data.data_id
             << std::endl;
 
+        // CURLオブジェクト生成失敗はRetry対象とする
         m_retryableError = true;
 
         return false;
@@ -193,6 +243,24 @@ bool CloudflareClient::sendSensorData(
         headers,
         "Content-Type: application/json");
 
+    // Header追加に失敗した場合は送信を中止する
+    if (headers == nullptr)
+    {
+        std::cerr
+            << "HTTP Content-Type header creation failed. "
+            << "data_id="
+            << data.data_id
+            << std::endl;
+
+        // CURLオブジェクトを解放する
+        curl_easy_cleanup(curl);
+
+        // Header生成失敗はRetry対象外とする
+        m_retryableError = false;
+
+        return false;
+    }
+
     // Shared Secretを認証用Headerの文字列に連結する
     const std::string authenticationHeader =
         SHARED_SECRET_HEADER_NAME
@@ -200,57 +268,144 @@ bool CloudflareClient::sendSensorData(
         + m_sharedSecret;
 
     // 認証用Headerをリストに追加する
-    headers = curl_slist_append(
-        headers,
-        authenticationHeader.c_str());
+    struct curl_slist* appendedHeaders =
+        curl_slist_append(
+            headers,
+            authenticationHeader.c_str());
 
-    // HTTPリクエストの送信先URLを設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_URL,
-        m_workerUrl.c_str());
+    // Header追加に失敗した場合は生成済みリストを解放する
+    if (appendedHeaders == nullptr)
+    {
+        std::cerr
+            << "Authentication header creation failed. "
+            << "data_id="
+            << data.data_id
+            << std::endl;
 
-    // HTTPメソッドをPOSTに設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_POST,
-        1L);
+        // すでに生成されているHeaderリストを解放する
+        curl_slist_free_all(headers);
 
-    // POSTリクエストの本文にJSON文字列を設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_POSTFIELDS,
-        jsonData.c_str());
+        // CURLオブジェクトを解放する
+        curl_easy_cleanup(curl);
 
-    // HTTPリクエストに使用するHeaderリストを設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_HTTPHEADER,
-        headers);
+        // Header生成失敗はRetry対象外とする
+        m_retryableError = false;
 
-    // レスポンス受信時に実行するCallback関数を設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_WRITEFUNCTION,
-        writeCallback);
+        return false;
+    }
 
-    // Callback関数にレスポンス格納先のアドレスを渡す
-    curl_easy_setopt(
-        curl,
-        CURLOPT_WRITEDATA,
-        &response);
+    // 追加に成功したHeaderリストを更新する
+    headers = appendedHeaders;
 
-    // HTTP通信全体のタイムアウトを5秒に設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_TIMEOUT,
-        5L);
+    // libcurlの設定APIを呼び出す処理をまとめる
+    const auto setOption =
+        [curl](CURLoption option, auto value) -> CURLcode
+        {
+            return curl_easy_setopt(
+                curl,
+                option,
+                value);
+        };
 
-    // 接続確立までのタイムアウトを5秒に設定する
-    curl_easy_setopt(
-        curl,
-        CURLOPT_CONNECTTIMEOUT,
-        5L);
+    // libcurlの設定結果を確認し、失敗した場合はログを出力する
+    const auto configureOption =
+        [&setOption, &data](
+            CURLoption option,
+            auto value,
+            const char* optionName) -> bool
+        {
+            // 指定されたlibcurlオプションを設定する
+            const CURLcode result =
+                setOption(
+                    option,
+                    value);
+
+            // 設定に失敗した場合はエラー内容を出力する
+            if (result != CURLE_OK)
+            {
+                std::cerr
+                    << "libcurl option setting failed. "
+                    << "option="
+                    << optionName
+                    << ", data_id="
+                    << data.data_id
+                    << ", error="
+                    << curl_easy_strerror(result)
+                    << std::endl;
+
+                return false;
+            }
+
+            return true;
+        };
+
+    // HTTPリクエストの設定を順番に行う
+    // いずれかの設定に失敗した場合はHTTP送信を実行しない
+    const bool configurationSuccess =
+        configureOption(
+            CURLOPT_URL,
+            m_workerUrl.c_str(),
+            "CURLOPT_URL")
+        &&
+        configureOption(
+            CURLOPT_POST,
+            1L,
+            "CURLOPT_POST")
+        &&
+        configureOption(
+            CURLOPT_POSTFIELDS,
+            jsonData.c_str(),
+            "CURLOPT_POSTFIELDS")
+        &&
+        configureOption(
+            CURLOPT_HTTPHEADER,
+            headers,
+            "CURLOPT_HTTPHEADER")
+        &&
+        configureOption(
+            CURLOPT_WRITEFUNCTION,
+            writeCallback,
+            "CURLOPT_WRITEFUNCTION")
+        &&
+        configureOption(
+            CURLOPT_WRITEDATA,
+            &response,
+            "CURLOPT_WRITEDATA")
+        &&
+        configureOption(
+            CURLOPT_TIMEOUT,
+            5L,
+            "CURLOPT_TIMEOUT")
+        &&
+        configureOption(
+            CURLOPT_CONNECTTIMEOUT,
+            5L,
+            "CURLOPT_CONNECTTIMEOUT")
+        &&
+        configureOption(
+            CURLOPT_SSL_VERIFYPEER,
+            1L,
+            "CURLOPT_SSL_VERIFYPEER")
+        &&
+        configureOption(
+            CURLOPT_SSL_VERIFYHOST,
+            2L,
+            "CURLOPT_SSL_VERIFYHOST");
+
+    // libcurlの設定に失敗した場合は送信せずにリソースを解放する
+    if (!configurationSuccess)
+    {
+        // HTTP Headerリストを解放する
+        curl_slist_free_all(headers);
+
+        // CURLオブジェクトを解放する
+        curl_easy_cleanup(curl);
+
+        // ローカル設定APIの失敗はRetry対象外とする
+        m_retryableError = false;
+
+        return false;
+    }
 
     // HTTPリクエストを実行する
     const CURLcode result =
@@ -263,52 +418,80 @@ bool CloudflareClient::sendSensorData(
     if (result != CURLE_OK)
     {
         std::cerr
-            << "HTTP communication failed: "
+            << "HTTP communication failed. "
+            << "data_id="
+            << data.data_id
+            << ", error="
             << curl_easy_strerror(result)
             << std::endl;
 
-        // 通信エラーをRetry対象として記録する
+        // libcurlの通信エラーをRetry対象として記録する
         m_retryableError = true;
     }
     else
     {
         // HTTPレスポンスのステータスコードを取得する
-        curl_easy_getinfo(
-            curl,
-            CURLINFO_RESPONSE_CODE,
-            &m_lastHttpStatusCode);
+        const CURLcode infoResult =
+            curl_easy_getinfo(
+                curl,
+                CURLINFO_RESPONSE_CODE,
+                &m_lastHttpStatusCode);
 
-        std::cout
-            << "HTTP status="
-            << m_lastHttpStatusCode
-            << std::endl;
-
-        // HTTPステータスコードが2xxの場合は送信成功とする
-        if (m_lastHttpStatusCode >= 200 &&
-            m_lastHttpStatusCode < 300)
-        {
-            success = true;
-            m_retryableError = false;
-        }
-        // HTTPステータスコードが5xxの場合はRetry対象とする
-        else if (
-            m_lastHttpStatusCode >= 500 &&
-            m_lastHttpStatusCode < 600)
+        // HTTPステータスの取得に失敗した場合はエラーを出力する
+        if (infoResult != CURLE_OK)
         {
             std::cerr
-                << "HTTP 5xx received."
+                << "HTTP status retrieval failed. "
+                << "data_id="
+                << data.data_id
+                << ", error="
+                << curl_easy_strerror(infoResult)
                 << std::endl;
 
-            m_retryableError = true;
+            // HTTPステータスを取得できなかった場合は0とする
+            m_lastHttpStatusCode = 0;
+
+            // HTTPステータス取得APIの失敗はRetry対象外とする
+            m_retryableError = false;
         }
-        // 2xx・5xx以外の場合はRetry対象外とする
         else
         {
-            std::cerr
-                << "HTTP 4xx or other error received."
+            std::cout
+                << "HTTP status="
+                << m_lastHttpStatusCode
                 << std::endl;
 
-            m_retryableError = false;
+            // HTTPステータスコードが2xxの場合は送信成功とする
+            if (m_lastHttpStatusCode >= 200 &&
+                m_lastHttpStatusCode < 300)
+            {
+                success = true;
+                m_retryableError = false;
+            }
+            // HTTPステータスコードが5xxの場合はRetry対象とする
+            else if (
+                m_lastHttpStatusCode >= 500 &&
+                m_lastHttpStatusCode < 600)
+            {
+                std::cerr
+                    << "HTTP 5xx received. "
+                    << "data_id="
+                    << data.data_id
+                    << std::endl;
+
+                m_retryableError = true;
+            }
+            // 2xx・5xx以外の場合はRetry対象外とする
+            else
+            {
+                std::cerr
+                    << "HTTP 3xx, 4xx or other error received. "
+                    << "data_id="
+                    << data.data_id
+                    << std::endl;
+
+                m_retryableError = false;
+            }
         }
     }
 
